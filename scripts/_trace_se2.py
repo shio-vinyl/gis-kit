@@ -74,6 +74,17 @@ def snap_seed(strength, seed, snap):
     return (py, px), distance
 
 
+def axis_lower_bound(costs, end):
+    # Every movement crossing an interval samples only its adjacent positions
+    # and, for a two-pixel move, at most one more on either side. Charge the
+    # minimum over that span for each crossed interval, ignoring the other axis.
+    count = len(costs) - 1
+    padded = np.pad(costs, (1, 1), mode='edge')
+    intervals = np.minimum.reduce([padded[i:i + count] for i in range(4)])
+    cumulative = np.r_[0.0, np.cumsum(intervals, dtype=float)]
+    return np.abs(cumulative - cumulative[end])
+
+
 def minimum_path(costs, start, end):
     """A* with an admissible heading-relaxed planar geodesic heuristic."""
     height, width = costs.shape[1:]
@@ -81,9 +92,12 @@ def minimum_path(costs, start, end):
     # Any knight-length step is integrated along the cheaper of its two
     # cardinal/diagonal decompositions, scaled to the straight-step length.
     # The planar metric relaxes each of those substeps and every short step.
-    planar = MCP_Geometric(costs.min(axis=0).astype(float) * RELAXATION)
+    relaxed = costs.min(axis=0).astype(float)
+    planar = MCP_Geometric(relaxed * RELAXATION)
     remaining = planar.find_costs([end])[0]
-    del planar
+    np.maximum(remaining, axis_lower_bound(relaxed.min(axis=0), end[1])[None, :], out=remaining)
+    np.maximum(remaining, axis_lower_bound(relaxed.min(axis=1), end[0])[:, None], out=remaining)
+    del planar, relaxed
 
     angles = [math.atan2(dy, dx) for dy, dx in STEPS]
     transitions = []
