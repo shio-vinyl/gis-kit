@@ -16,13 +16,11 @@ python display-vector.py --source plots.gpkg --layer plots --fields landuse --pr
 - **输入**：EPSG:4326 的面（GeoPackage 图层或 GeoJSON）；`--fields` 列出要保留的属性。
 - **id**：`--id-field` 在视角内必须唯一，写在面上，也是国界两侧 `a`、`b` 的值。只用来填色的面（如地块）常常没有唯一字段，可以不给：此时用源数据的要素 id（FID）作 id，字段名 `fid`，GeoPackage 从 1 起、GeoJSON 从 0 起。FID 不随视角变（读入位置会变），同一要素在各张图里 id 相同，重复运行逐字节一致；但它只在这份源数据里唯一，不能拿来挂接别的数据。清单 `source.id_field` 为 `fid`、`source.id_generated` 为 `true`，`record.json` 的 `assumptions` 里写明。`--keep` 要按名字点出单元，必须给 `--id-field`，否则报错；`--fields` 里有 `fid` 时也要求把它作为 `--id-field` 给出。
 - **概括**（全部在 Web 墨卡托米制下进行，像素处处等大）：
-  1. 先删去小于 `--min-area-px`（屏幕默认 4）平方像素的部件，它们是大部分顶点，也不与别的单元共边；
-  2. 按 `--tolerance-px`（屏幕默认 0.5）像素做共边简化，相邻单元的公共边保持重合；
-  3. 简化后再按同一阈值删一次，整个单元都过小时记入 `units_dropped` 并写警告；`--keep` 列出的单元保留其最大部件（如欧盟地图里的马耳他）；
-  4. 陆上国界：每对相邻单元取一次公共边，允许亚像素的缝隙或重叠，并去掉紧贴海岸的端头；
-  5. 海岸线：所有面合并（闭合亚像素缝隙）后的外轮廓，去掉视角裁剪边框。
+  1. 裁切后剔除小于 `--min-area-px`（屏幕默认 4）平方像素的部件。`--keep` 列出的单元在全部部件过小时保留其最大部件；略去的单元写入 `units_dropped`。
+  2. 按 `--tolerance-px`（屏幕默认 0.5）限制保留部件在 Web 墨卡托中的最大简化位移。共边只简化一次，保留接点与裁剪框顶点。面重叠或相邻边顶点不匹配时，先修复源数据。
+  3. 陆上国界取两侧有面的边，每一对单元共用一条记录。海岸线取单侧有面的边，扣除裁剪框边，两者都与输出面的边精确重合。
 - **印刷图**：按厘米排版、按 dpi 出图的地图用 `--profile print`，见文末「印刷图」一节。
-- **坐标**：取到约 1/20 像素的小数位（最多 6 位），网格取整后结果逐字节可重复。
+- **坐标**：使用双精度经纬度（`precision_degrees: null`），面、国界、海岸线使用相同的坐标。
 - **输出**：`areas.geojson`（单元，带 id 与保留属性）、`boundaries.geojson`（陆上国界，属性 `a`、`b` 为两侧 id）、`coast.geojson`、`display-vector.json`（约定 `display-vector` v1）与 `record.json`。目录必须是新的；同一输入、参数与视角两次运行，三份 GeoJSON 逐字节相同。
 - **缓存**：`--cache` 目录按源文件标识（名称、大小、修改时间）、参数与视角取键；命中时直接复制结果（`record.json` 的 `cache.status` 为 `hit`），首次为 `miss`。
 
