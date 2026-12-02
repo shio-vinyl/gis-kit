@@ -20,13 +20,13 @@ def test_tps_independent_gates(tmp_path,gate):
     image,gcps,p=gcp_fixture(tmp_path);data=json.loads(gcps.read_text(encoding='utf-8'))
     if gate=='world':data['acceptance_policy']['max_check_rmse']=0
     elif gate=='inverse':p['max_inverse_error_px']=1e-12
-    elif gate=='roundtrip':p['max_roundtrip_px']=1e-12
+    elif gate=='roundtrip':p['max_roundtrip_px']=1e-15
     elif gate=='coverage':data['frame']['pixel_region']=box(0,0,49,49).__geo_interface__
     else:
         data['points'][3]['world'][0]-=80
     gcps.write_text(json.dumps(data), encoding='utf-8');r=G.execute(image,gcps,p,tmp_path/'held')
     assert r['status']=='hold' and not (tmp_path/'held/warped.tif').exists()
-    expected=dict(world='Frozen world',inverse='Frozen inverse',roundtrip='Inverse roundtrip',coverage='Fit hull',fold='Sampled fold')[gate]
+    expected=dict(world='Frozen world',inverse='Frozen inverse',roundtrip='Inverse roundtrip',coverage='Fit hull',fold='Certified fold')[gate]
     assert any(expected in reason for reason in r['reasons'])
 
 @pytest.mark.parametrize('resampling',['nearest','bilinear'])
@@ -46,7 +46,7 @@ def test_tps_holes_transparent_alpha(tmp_path,resampling):
         np.testing.assert_array_equal(d.dataset_mask(),d.read(4))
         if resampling=='bilinear':
             rr,cc=np.indices((d.height,d.width));xx,yy=rio.transform.xy(d.transform,rr.ravel(),cc.ravel())
-            with G.transformer(base) as tr:pix=G.inverse(tr,np.column_stack((xx,yy)))
+            with G.transformer(base) as tr:pix=G.approximate_inverse(tr,np.column_stack((xx,yy)))
             # Interior unmasked 2x2 support only. Predeclared uint8 quantization
             # tolerance is one DN; geometry/pixel location is never loosened.
             keep=(pix[:,0]>10)&(pix[:,0]<40)&(pix[:,1]>5)&(pix[:,1]<40)&((pix[:,0]>32)|(pix[:,1]<15))
@@ -94,3 +94,21 @@ def test_sampled_cubic_handoff_readback_and_relocation(tmp_path):
     with pytest.raises(ValueError,match='source or GPKG hash'):
         G.execute(image,gcps,p,tmp_path/'bad',pixel_vectors=path,pixel_manifest=manifest,vector_step_px=.5)
     assert not (tmp_path/'bad').exists()
+
+
+def test_adaptive_handoff_file_has_target_unit_bound(tmp_path):
+    image, gcps, policy = gcp_fixture(tmp_path)
+    pixels, manifest, _ = export_curve(tmp_path, image)
+    output = tmp_path / 'adaptive'
+    result = G.execute(image, gcps, policy, output, pixel_vectors=pixels,
+                       pixel_manifest=manifest, vector_tolerance_world=.001)
+    assert result['status'] == 'pass'
+    assert result['certificate']['status'] == 'certified'
+    certificate_file = output / result['certificate']['file']
+    assert G.digest(certificate_file) == result['certificate']['sha256']
+    handoff = result['vector_handoff']
+    assert handoff['world_chord_units'] == 'metre'
+    assert 0 < handoff['world_chord_error_upper'] <= handoff['world_chord_tolerance'] == .001
+    frame = gpd.read_file(output / handoff['file'])
+    assert frame.crs.to_epsg() == 32645 and list(frame.id) == ['cubic', 'hole']
+    assert len(frame.geometry.iloc[1].interiors) == 1

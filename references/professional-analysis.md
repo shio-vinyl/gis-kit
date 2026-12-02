@@ -69,8 +69,20 @@ $PY gis-kit/scripts/nonlinear-georef.py source.png gcps.json --params policy.jso
   --backend-gdalwarp "$EXISTING_GDALWARP" --output "$RUN/tps"
 ```
 
-复用仿射控制点/图框/来源哈希契约，至少 6 fit + 4 冻结 check，保留仿射基准；TPS 通过 GDAL 原生控制点转换。额外 policy 明确 `grid_step_px/max_inverse_error_px/max_roundtrip_px/max_condition/resolution/resampling/rationale`。逆向误差与诊断间距为**源图像素**，输出分辨率为目标 CRS 单位。输出双空间残差、采样 Jacobian/折叠与条件数、图框叠加。抽样无折叠不构成全域证明，check 点禁止后验重挑；hold 不发布 TIFF。
+复用仿射控制点、图框与来源哈希的契约。至少 6 个 fit 点拟合插值 TPS，至少 4 个冻结 check 点独立验收，并保留仿射基准。policy 继续使用 `grid_step_px/max_inverse_error_px/max_roundtrip_px/max_condition/resolution/resampling/rationale`。诊断格网和逆向门槛均以源像素度量，输出分辨率以目标 CRS 单位度量。诊断将 GDAL 逆向样条作为初值，用解析 Jacobian 做阻尼 Newton 迭代，并按 GCP ID 或像素坐标记录未收敛的点。图框、check 点和双空间残差仍写入记录，任何门槛未通过时不发布 TIFF 或矢量成果。
 
-实际重采样调用明确的既有 `gdalwarp -tps -et 0`，关闭 0.125px 近似（Rasterio 1.4.3 `reproject` 的 GCP 路径不能用普通 ERROR_THRESHOLD 参数关闭它）。永久回归在非半像元平局位置按独立逆变换核对最近邻源像素，严格零误差；只允许目标格网 1e-9 像元以内的浮点范围表达误差。源框/孔洞以 alpha 掩膜，不修改原图。可选 `--pixel-vectors sampled.gpkg --pixel-manifest export.json --vector-step-px 1` 交接已由原标注导出器沿曲线采样的像素候选；先检查原图/GPKG 哈希与 `sampling_tolerance_pixels`，再按源像素步长加密线段并 TPS 转换，绝不变换贝塞尔控制柄。仅接收完全位于有效图框内的对象，跨框、孔洞穿越、空/无效对象列为遗漏；保留面孔洞、属性、未解决像素问题与原源副本。vectors.gpkg 逐几何/属性/CRS 回读，相对路径交接包可移动。原曲线采样容差和弦长属于源像素约束，不保证世界空间曲线逼近误差；地面/历史真实性保持未知。
+### 连续域 TPS 证书
+
+`tps-certificate.json` 包含拟合系数、区间证据、图框包围盒和可重放的四叉树叶节点。将源坐标等比缩放为二进制标度，以 `q = ||x - p||²`、`U(q) = q ln(q)` 为基函数。拟合系数的区间由数值解的预条件残差得到。对拟合方程 `Mc = b` 和近似逆矩阵 `R`，若向外舍入后的 `||I - RM||∞ < 1`，则系数误差上界为 `||R(b - Mĉ)||∞ / (1 - ||I - RM||∞)`。中心处的梯度取连续极限零。跨中心的单元使用 `r|1 + ln(r²)|` 的径向极值包住梯度，避开该处 Hessian 的对数奇异性。
+
+每个通过的单元证明沿仿射基准的有向行列式严格为正，且 `||J||²_F / |det J| = κ + 1/κ` 的区间上界满足声明的条件数门槛。由于源像素 y 向下，正常配准的原始行列式可以为负。完全位于图框外或孔洞内的单元使用有理数相交测试排除。证书在样点处证实符号反转时记录反例坐标，也能记录独立的条件数反例。达到细分上限仍有未决单元时保持 hold，包括不能以严格界排除的零行列式。正行列式只证明局部单射。若四叉树覆盖的整个包围盒上，固定预条件后的 Jacobian 对称部分均正定，则沿任意两点的线段积分证明全局单射，证书另外记录这个结论。仓库内的 `_tps.verify_certificate` 可用同一 `affine.json` 中的 fit 像素、`target_world` 与图框重放并验证证书。
+
+实际栅格重采样调用既有 `gdalwarp -tps -et 0` 并关闭外层 0.125px 变换近似。解析证书量化由冻结 fit 点定义的插值函数，GDAL 栅格路径继续使用原生浮点变换和逆向样条。永久回归在非半像元平局位置按独立 GDAL 逆变换核对最近邻源像素，严格零误差。源框和孔洞以 alpha 掩膜，输出格网的表达误差门槛为 1e-9 像元。
+
+### 目标 CRS 矢量弦高公差
+
+可选 `--pixel-vectors sampled.gpkg --pixel-manifest export.json --vector-tolerance-world 0.01` 交接由原标注导出器沿曲线采样的像素候选。单位来自目标 CRS 轴，结果写明最大弦偏差上界。也可同时指定 `--vector-step-px` 限制像素分段长度，或沿用仅指定 `--vector-step-px` 的旧交接。目标 CRS 公差模式在原像素折线每段上递归细分。远离 fit 点时，用局部二阶导上界除以 8 控制线性插值误差；含 fit 点时，改用一阶导数区间宽度除以 4，并计入目标顶点舍入误差。弦高证明覆盖已采样像素折线的 TPS 像，原曲线采样公差另行记录。
+
+交接先检查原图与 GPKG 哈希及 `sampling_tolerance_pixels`，只接收完全位于有效图框内的对象。跨框、穿过孔洞、空或无效的对象列为遗漏。输出保留面孔洞、属性、未解决像素问题和原始文件副本，并回读逐几何、属性及 CRS。程序不会变换贝塞尔控制柄或评估地面与历史真实性。
 
 资源中 SELF RSS 是本进程高水位，CHILDREN 是已结束子进程的最大 RSS；均不声称并发进程树峰值。测试没有相同口径性能改善结论。
