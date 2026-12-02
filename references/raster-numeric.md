@@ -9,7 +9,7 @@
 - 要求已知 CRS、北向上网格；多输入必须同 CRS、原点、像元大小、宽高，禁止隐式对齐。先用 `align` 或 `warp` 明确重采样。外部 raster sidecar 和活动 SQLite sidecar 拒绝。`rasterize` 的输入用作参考网格，其他数值操作读取选定波段；`redistribute` 的目标另用 `reference`。
 - `operands: [{"input":0,"band":2},{"input":1,"band":1}]` 明确操作数次序；输入索引从 0 起，波段从 1 起。缺省为每个输入的 `band`（默认 1），不会隐式选取全部波段。无效值及掩膜转为缺失；有效零保持有效。未经校准的 scale/offset 非默认波段拒绝分析。
 - `combine`、`bands`、`update` 及局部 `transform`（rules/clip/invalidate/log/exp/sqrt/abs/power）默认逐窗口读取、计算、编码、写出和回读。`block_size` 默认 256；`max_elements` 默认 10000000，在这些路径限制 **操作数数量 × 单窗口像元数**，临时数组仍为其数倍。`gdal_cache_mb` 默认 64，限制 GDAL 块缓存；GTiff 使用 256×256 存储块，COG 转换使用单线程。计算窗口与存储块无需相同。`record.execution` 记录实际路径、窗口与缓存限制。
-- `transform` 的 auto_class/minmax/zscore、`rasterize`、`allocate/redistribute` 继续使用有界全量数组，`max_elements` 在这些路径限制全图操作数或贡献波段元素数；全局分位数、归一化和精确守恒没有被改成分块近似。几何精确求交另有 `max_intersections`，默认 2000000，超限失败。整理模块的连通标记等也不属于局部窗口链。
+- `transform` 的 auto_class/minmax/zscore、`rasterize`、`allocate` 继续使用有界全量数组；`redistribute` 按下文选择全量或窗口处理。`max_elements` 限制全图操作数或贡献波段元素数；全局分位数、归一化和精确守恒没有被改成分块近似。几何精确求交另有 `max_intersections`，默认 2000000，超限失败。整理模块的连通标记等也不属于局部窗口链。
 - `zonal`、`allocate`、`rasterize`、`class_area` 和 `zonal_fill` 共享 `fractional` 覆盖核。扫描线确定完整内外像元，交集裁剪只处理多边形边进入像元开内部的位置。保留世界坐标的实际像元边界。`zonal` 使用块内实际像元面积，其余四项使用变换行列式给出的名义面积。`max_intersections` 继续按原候选包围盒计数。
 - 边界判定在浮点结果无法确定格网线归属时，直接用已存储的二进制坐标进行有理数比较。边界穿过像元开内部且 GEOS 返回零面积时，有理数面积回退保留真实的正覆盖。纯点或线接触仍为零。`zonal` 跳过不与面包围盒相交的块，每个工作块最多 256×256 像元。
 - 两类路径均保留 `max_pixels` 默认 50000000 的单输入总像元保护；窗口化不自动取消任务规模上限。窗口路径不保留全图 NumPy 数组或逐窗口哈希列表；解码哈希亦分段计算。但 GDAL 源压缩块、驱动元数据、矢量掩膜几何和分类规则是额外成本，`gdal_cache_mb` 不等于进程 RSS 上限。处理巨大 strip、复杂矢量或大量波段前需核查输入结构并实测；不承诺所有算子、输入编码或 Composer 显示路径均低内存。
@@ -106,5 +106,6 @@
 
 `redistribute` 使用来源单波段、`reference` 目标网格、`quantity: total/density` 和 `assumption: uniform_within_source_pixel`。仅同一投影 CRS 的北向上规则网格；通过轴对齐像元精确矩形交集转移来源质量，支持非整数倍分辨率、偏移网格、裁短范围和有效零。拒绝比率、类别、负量及跨 CRS 变换，不调用普通重采样假冒守恒。
 
+- 源和目标各不超过 512² 像元且全量工作数组符合内存预算时，默认走全量 CSR。较大网格、全量工作区超预算，或显式给出 `block_size` / `gdal_cache_mb` 时走窗口路径（默认 256 / 64 MiB）。窗口路径先完整扫描源波段校验质量、统计未分配量及候选预算；再分块读入每个目标窗的来源支持，并用补偿累加质量和覆盖度。源和目标窗均可随内存预算缩小，轴权重常驻。`max_pixels`、`max_elements` 和 `max_intersections` 仍限制整个任务。全量和窗口的浮点归约顺序可能不同，均执行守恒和完整写后回读。
 - total 为每像元总量；density 为每平方米密度，先乘来源像元平方米转总量，转移后除以完整目标像元平方米。输出 `coverage.tif` 记录每目标像元的已知来源面积比例；密度仅代表已知质量/完整像元面积，不估计缺失部分的真实值。
 - 完全没有已知来源支持的目标像元为 NoData；部分覆盖不自动外推。落在目标范围外的已知量记入 unallocated；目标 reference 只指定网格，不施加其自身掩膜。两轴分别构建稀疏交叠权重；以有效值与有效掩膜计算质量和面积，并以每源像元未覆盖比例独立计算未转移量。`max_intersections` 沿用原候选窗计数，包括浮点舍入多出的零面积边界候选。原量=已转移+未转移，容差同 allocate；写后再次回算检查。没有椭球或跨投影守恒、分布式求解、业务权重验证；配方接入归下一阶段，不在此接口扩展。

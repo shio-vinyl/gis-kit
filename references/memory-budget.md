@@ -18,7 +18,7 @@ GIS_KIT_MEMORY_BUDGET=2GiB "$PY" "$GIS_SKILL/scripts/terrain.py" ...
 
 | 对象 | 方法 | `basis` |
 |---|---|---|
-| 栅格 | 宽 × 高 × 份数 × 工作 dtype 字节数（默认 float64）。份数按合成样本（400 万、1600 万像元，float32、int16、int32）实测的峰值 RSS 减去导入基线校正：`terrain` 14（带 hillshade 15）、`terrain-detail` 7、`display` 8（`mode: values` 10）、`mosaic` 8、数值全量运算 输入 + 8、栅格整理 输入 + 9。redistribute 另联合估算源网格、目标网格、两轴权重和较小的乘法中间阵；focal 及 fill_holes 还估算邻域批次、标签或近邻树工作区。KDE 按算法估算稠密网格、卷积及批次工作区。`warp`、`align`：GDAL 分块读时是目标数组 4 份加不超过 320 MiB 的工作区；退回整读时加源 6 份。`terrain-backend`、`terrain-cost`、`hydro-review`、`redistribute` 没有实测过（缺 GRASS 或未跑），份数仍按代码持有的数组声明 | `decoded_pixels` |
+| 栅格 | 宽 × 高 × 份数 × 工作 dtype 字节数（默认 float64）。份数按合成样本（400 万、1600 万像元，float32、int16、int32）实测的峰值 RSS 减去导入基线校正：`terrain` 14（带 hillshade 15）、`terrain-detail` 7、`display` 8（`mode: values` 10）、`mosaic` 8、数值全量运算 输入 + 8、栅格整理 输入 + 9。redistribute 全量路径另联合估算源网格、目标网格、两轴权重和较小的乘法中间阵；窗口路径估算常驻轴权重与源、目标工作窗，按预算缩窗；focal 及 fill_holes 还估算邻域批次、标签或近邻树工作区。KDE 按算法估算稠密网格、卷积及批次工作区。`warp`、`align`：GDAL 分块读时是目标数组 4 份加不超过 320 MiB 的工作区；退回整读时加源 6 份。`terrain-backend`、`terrain-cost`、`hydro-review`、`redistribute` 没有实测过（缺 GRASS 或未跑），份数仍按代码持有的数组声明 | `decoded_pixels` |
 | 图像（PIL） | 宽 × 高 × 该工具这一步的每像元字节数（按解码和转换步骤算，没有实测） | `decoded_pixels` |
 | 矢量图层 | 抽样前 1000 个要素，算出每要素字节数（属性 deep 内存 + 坐标数 × 16 + 每对象 128 字节），乘以要素数，再乘峰值系数 3 | `sampled_features` |
 
@@ -41,7 +41,7 @@ GIS_KIT_MEMORY_BUDGET=2GiB "$PY" "$GIS_SKILL/scripts/terrain.py" ...
 
 ## 覆盖范围
 
-**栅格**：`terrain`、`terrain-detail`、`terrain-backend`、`terrain-cost`、`hydro-review`，`raster` 的 display / warp / align / mosaic，`package` 的栅格，栅格整理（cleanup）操作，以及数值栅格的整幅运算和 redistribute 目标网格。按窗口处理的路径内存由窗口大小决定，不检查。
+**栅格**：`terrain`、`terrain-detail`、`terrain-backend`、`terrain-cost`、`hydro-review`，`raster` 的 display / warp / align / mosaic，`package` 的栅格，栅格整理（cleanup）操作，以及数值栅格的整幅运算和 redistribute 的全量或窗口工作区。其他按窗口处理的路径内存由窗口大小决定。
 
 **图像**：`nonlinear-georef`、`oriented-crop`、`raster-local-trace`、`raster-annotate` 的视图和 `raster-georef` 的预览。
 

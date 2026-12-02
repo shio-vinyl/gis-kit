@@ -251,11 +251,13 @@ def encode(data, p):
 
 
 def row_strips(ds, pixels, bands=None):
-    """Yield ``(band, window)`` full-width row strips of at most ``pixels`` cells (one row minimum)."""
-    rows = max(1, pixels//ds.width)
+    """Yield row-major ``(band, window)`` with at most ``pixels`` cells."""
+    width = min(ds.width, pixels)
+    rows = max(1, pixels//width)
     for band in bands or range(1, ds.count+1):
         for y in range(0, ds.height, rows):
-            yield band, Window(0, y, ds.width, min(rows, ds.height-y))
+            for x in range(0, ds.width, width):
+                yield band, Window(x, y, min(width, ds.width-x), min(rows, ds.height-y))
 
 
 def band_fsum(ds, band, pixels=1 << 20):
@@ -445,13 +447,30 @@ def _overlap_axis(source, target, axis):
     return weights.T.tocsr(), candidates, np.asarray(weights.sum(axis=1)).ravel()
 
 
+def _redistribute_memory(source, target):
+    y_cells = target.height*source.width
+    x_cells = source.height*target.width
+    axis_sizes = source.width+source.height+target.width+target.height
+    return 72*source.width*source.height+64*target.width*target.height+16*min(x_cells, y_cells)+192*axis_sizes
+
+
+def _remap_axes(x, y, values):
+    """Apply the two sparse operators in the order with the smaller intermediate."""
+    return (x @ (y @ values).T).T if y.shape[0]*x.shape[1] <= y.shape[1]*x.shape[0] else y @ (x @ values.T).T
+
+
+def _conserved_mass(data, valid, scale):
+    mass = np.where(valid, data, 0.)*scale
+    if np.any(mass < 0):
+        raise ValueError('Conserved quantities must be nonnegative')
+    if not np.isfinite(mass).all():
+        raise ValueError('Conservative redistribution failed')
+    return mass
+
+
 def _redistribute_values(source, target, data, mass_scale, budget):
     from _budget import require
 
-    # Include both grids, both CSR operators and the smaller dense intermediate.
-    along_y = target.height*source.width
-    along_x = source.height*target.width
-    axis_sizes = source.width+source.height+target.width+target.height
     valid = np.isfinite(data)
     target_cells = target.width*target.height
     dimensions = dict(input=source.name, basis='decoded_pixels')
@@ -459,7 +478,7 @@ def _redistribute_values(source, target, data, mass_scale, budget):
         require(72*data.size+64*target_cells, **dimensions)
         out = np.zeros((target.height, target.width))
         return out, out.copy(), 0., 0.
-    require(72*data.size+64*target_cells+16*min(along_x, along_y)+192*axis_sizes, **dimensions)
+    require(_redistribute_memory(source, target), **dimensions)
 
     x, xc, x_coverage = _overlap_axis(source, target, 1)
     y, yc, y_coverage = _overlap_axis(source, target, 0)
@@ -467,22 +486,15 @@ def _redistribute_values(source, target, data, mass_scale, budget):
     if budget[0] < 0:
         raise ValueError('Exceeded max_intersections guard')
 
-    def remap(values):
-        return (x @ (y @ values).T).T if along_y <= along_x else y @ (x @ values.T).T
-
-    mass = np.where(valid, data, 0.)*mass_scale
-    if np.any(mass < 0):
-        raise ValueError('Conserved quantities must be nonnegative')
-    if not np.isfinite(mass).all():
-        raise ValueError('Conservative redistribution failed')
+    mass = _conserved_mass(data, valid, mass_scale)
     original = math.fsum(mass.ravel())
     # Independently account for the part of each source cell outside the target.
     outside = np.maximum(0., 1.-y_coverage[:, None]*x_coverage[None, :])
     unallocated = math.fsum((mass*outside).ravel())
-    return remap(mass), remap(valid.astype(float)), original, unallocated
+    return _remap_axes(x, y, mass), _remap_axes(x, y, valid.astype(float)), original, unallocated
 
 
-def redistribute(source, target, data, p, stage, budget):
+def _redistribution_units(source, target, p):
     kind = choice(p['quantity'], ('total', 'density'))
     if source.crs != target.crs:
         raise ValueError('Conservative redistribution requires the same projected CRS')
@@ -491,27 +503,41 @@ def redistribute(source, target, data, p, stage, budget):
         raise ValueError('Explicit within-pixel uniform assumption and float64 required')
     src_area = abs(source.transform.determinant)*factor
     dst_area = abs(target.transform.determinant)*factor
+    return kind, src_area, dst_area
+
+
+def _conservation_tolerance(original, assigned, unallocated):
+    tolerance = max(1e-9, original*1e-12)
+    if not math.isfinite(original+assigned+unallocated) or abs(assigned+unallocated-original) > tolerance:
+        raise ValueError('Conservative redistribution failed')
+    return tolerance
+
+
+def _redistribution_summary(result, support, kind, original, assigned, unallocated, back, tolerance):
+    if not math.isfinite(back) or abs(back-assigned) > tolerance:
+        raise ValueError('Conservative output back-calculation failed')
+    return dict(result, coverage=support, quantity=kind, area_unit='m2', source_total=original,
+                allocated=assigned, unallocated=unallocated, readback_total=back,
+                conservation_error=assigned+unallocated-original, tolerance=tolerance,
+                density_denominator='full destination cell square metres' if kind == 'density' else None,
+                missing_support='NoData outside all valid source support; partial cells use known mass only')
+
+
+def redistribute(source, target, data, p, stage, budget):
+    kind, src_area, dst_area = _redistribution_units(source, target, p)
     out, support_fraction, original, unallocated = _redistribute_values(
         source, target, data, src_area if kind == 'density' else 1., budget)
     touched = support_fraction > 0
     covered_area = support_fraction*src_area
     assigned = math.fsum(out.ravel())
-    tolerance = max(1e-9, original*1e-12)
-    if not math.isfinite(original+assigned+unallocated) or abs(assigned+unallocated-original) > tolerance:
-        raise ValueError('Conservative redistribution failed')
+    tolerance = _conservation_tolerance(original, assigned, unallocated)
     if kind == 'density':
         out /= dst_area
     result = write(stage, 'result.tif', np.where(touched, out, np.nan), target, p)
     with rio.open(stage/'result.tif') as check:
         back = band_fsum(check, 1)*(dst_area if kind == 'density' else 1)
-        if abs(back-assigned) > tolerance:
-            raise ValueError('Conservative output back-calculation failed')
     support = write(stage, 'coverage.tif', np.where(touched, np.clip(covered_area/dst_area, 0., 1.), np.nan), target, p, ['known_source_area_fraction'])
-    result.update(coverage=support, quantity=kind, area_unit='m2', source_total=original, allocated=assigned, unallocated=unallocated, readback_total=back,
-                  conservation_error=assigned+unallocated-original, tolerance=tolerance,
-                  density_denominator='full destination cell square metres' if kind == 'density' else None,
-                  missing_support='NoData outside all valid source support; partial cells use known mass only')
-    return result
+    return _redistribution_summary(result, support, kind, original, assigned, unallocated, back, tolerance)
 
 
 def is_local(operation, p):
@@ -578,6 +604,38 @@ def local_values(operation, arrays, p, mask=None):
     return out
 
 
+def _readback_windows(path, ds, fmt, size, capacity, expected, count, dtype, descriptions, valid_count, error):
+    """Verify a staged raster against its write-time digest and hash it in row order."""
+    if fmt == 'COG':
+        from rasterio.shutil import copy
+        temp = path.with_name('cog-'+path.name)
+        copy(path, temp, driver='COG', compress='DEFLATE', overview_resampling='nearest',
+             NUM_THREADS='1', BIGTIFF='IF_SAFER')
+        temp.replace(path)
+    with rio.open(path) as out:
+        same_grid(out, ds)
+        if out.count != count or out.dtypes != (dtype.name,)*count:
+            raise ValueError('Output metadata mismatch')
+        if descriptions and out.descriptions != tuple(descriptions):
+            raise ValueError('Band identity readback mismatch')
+        if out.scales != (1.,)*count or out.offsets != (0.,)*count:
+            raise ValueError('Output calibration not reset')
+        if fmt == 'COG' and out.tags(ns='IMAGE_STRUCTURE').get('LAYOUT') != 'COG':
+            raise ValueError('COG layout missing')
+        actual = hashlib.sha256()
+        for win in windows(ds.width, ds.height, size):
+            decoded = out.read(window=win, masked=True)
+            actual.update(decoded.data.astype(dtype.newbyteorder('<'), copy=False).tobytes())
+            actual.update((~np.ma.getmaskarray(decoded)).tobytes())
+        if actual.digest() != expected.digest():
+            raise ValueError('Decoded output mismatch')
+        digest = hashlib.sha256()
+        for band, win in row_strips(out, capacity):
+            digest.update(out.read(band, window=win).astype(dtype.newbyteorder('<'), copy=False).tobytes())
+        return {'artifact': path.name, 'artifact_sha256': fingerprint(path), 'output': inspect(out),
+                'decoded_sha256': digest.hexdigest(), 'valid_pixels': valid_count, 'max_abs_encoding_error': error}
+
+
 def process_windows(operation, datasets, selectors, p, stage):
     """Bounded raster buffers throughout calculation, encoding, COG and readback.
 
@@ -629,45 +687,10 @@ def process_windows(operation, datasets, selectors, p, stage):
                 valid_counts[i] += int(valid.sum())
                 errors[i] = max(errors[i], error)
         stack.close()  # Close GTiff before COG conversion/readback; cache limit stays active.
-        artifacts = []
-        for i, name in enumerate(names):
-            path = stage/name
-            if fmt == 'COG':
-                from rasterio.shutil import copy
-                temp = stage/('cog-'+name)
-                copy(path, temp, driver='COG', compress='DEFLATE', overview_resampling='nearest',
-                     NUM_THREADS='1', BIGTIFF='IF_SAFER')
-                temp.replace(path)
-            with rio.open(path) as out:
-                same_grid(out, ds)
-                if out.count != counts[i] or out.dtypes != (dtype.name,)*counts[i]:
-                    raise ValueError('Output metadata mismatch')
-                if descriptions[i] and out.descriptions != tuple(descriptions[i]):
-                    raise ValueError('Band identity readback mismatch')
-                if out.scales != (1.,)*out.count or out.offsets != (0.,)*out.count:
-                    raise ValueError('Output calibration not reset')
-                if fmt == 'COG' and out.tags(ns='IMAGE_STRUCTURE').get('LAYOUT') != 'COG':
-                    raise ValueError('COG layout missing')
-                actual = hashlib.sha256()
-                for win in windows(ds.width, ds.height, size):
-                    decoded = out.read(window=win, masked=True)
-                    actual.update(decoded.data.astype(dtype.newbyteorder('<'), copy=False).tobytes())
-                    actual.update((~np.ma.getmaskarray(decoded)).tobytes())
-                if actual.digest() != expected[i].digest():
-                    raise ValueError('Decoded output mismatch')
-                # Canonical band/row-order hash, independent of processing block size.
-                # Bound this pass too: wide rows are broken into contiguous segments.
-                digest = hashlib.sha256()
-                width = min(ds.width, capacity)
-                rows = max(1, capacity//width)
-                for band in range(1, out.count+1):
-                    for y in range(0, ds.height, rows):
-                        for x in range(0, ds.width, width):
-                            win = Window(x, y, min(width, ds.width-x), min(rows, ds.height-y))
-                            digest.update(out.read(band, window=win).astype(dtype.newbyteorder('<'), copy=False).tobytes())
-                artifacts.append({'artifact': name, 'artifact_sha256': fingerprint(path), 'output': inspect(out),
-                    'decoded_sha256': digest.hexdigest(), 'valid_pixels': valid_counts[i],
-                    'max_abs_encoding_error': errors[i]})
+        artifacts = [
+            _readback_windows(stage/name, ds, fmt, size, capacity, expected[i], counts[i], dtype,
+                              descriptions[i], valid_counts[i], errors[i])
+            for i, name in enumerate(names)]
     details = {'operands': selectors, 'sources': [inspect(d) for d in datasets],
         'derived': True, 'original_evidence_modified': False,
         'execution': {'mode': 'windowed', 'block_size': size, 'max_window_pixels': capacity,
@@ -690,11 +713,34 @@ def process(operation, datasets, p, stage, stack):
         return process_windows(operation, datasets, selectors, p, stage)
     guard_pixels(len(selectors)*ds.width*ds.height, positive_integer(p.get('max_elements', 10000000)), f'Operand arrays ({len(selectors)} x {ds.width} x {ds.height})', param='max_elements', way_out='Warp to a coarser resolution or clip first')
     # Operands plus output, masks, temporaries and the encoded copy; zscore measured 66-69 bytes per pixel.
-    check_raster(ds, arrays=len(selectors)+8)
-    arrays = [read_operand(datasets, item, p, operation) for item in selectors]
+    if operation != 'redistribute':
+        check_raster(ds, arrays=len(selectors)+8)
     details = {'operands': selectors, 'sources': [inspect(d) for d in datasets],
                'execution': {'mode': 'bounded_full_array'},
                'derived': True, 'original_evidence_modified': False}
+    if operation == 'redistribute':
+        from _budget import budget as memory_budget
+        from _raster_redistribute import redistribute_windows
+
+        if len(selectors) != 1:
+            raise ValueError('Redistribute requires one operand')
+        target = stack.enter_context(rio.open(p['reference']))
+        inspect(target)
+        if target.transform.b or target.transform.d or target.transform.a <= 0 or target.transform.e >= 0:
+            raise ValueError('Invalid target grid')
+        guard_pixels(target.width*target.height, positive_integer(p.get('max_pixels', 50000000)), f'Target grid ({target.width} x {target.height})', way_out='Choose a coarser reference grid')
+        guard_pixels(target.width*target.height, positive_integer(p.get('max_elements', 10000000)), f'Target grid ({target.width} x {target.height})', param='max_elements', way_out='Choose a coarser reference grid')
+        limit = memory_budget()
+        # An explicit block/cache requests windowing. Also window larger grids and
+        # tasks whose working arrays would not meet the active memory budget.
+        if ('block_size' in p or 'gdal_cache_mb' in p
+                or max(ds.width*ds.height, target.width*target.height) > 512**2
+                or (limit is not None and _redistribute_memory(ds, target) > limit)):
+            return dict(details, **redistribute_windows(datasets, selectors[0], target, p, stage, budget))
+        check_raster(ds, arrays=9)
+        data = read_operand(datasets, selectors[0], p, operation)
+        return dict(details, **redistribute(ds, target, data, p, stage, budget))
+    arrays = [read_operand(datasets, item, p, operation) for item in selectors]
     if operation == 'transform':
         if len(arrays) != 1:
             raise ValueError('Transform requires one operand')
@@ -742,16 +788,6 @@ def process(operation, datasets, p, stage, stack):
                        order=vectors[p['id']].astype(str).tolist(), reference_mask='grid only; source mask not inherited')
     elif operation == 'allocate':
         return dict(details, **allocate(ds, arrays, p, stage, budget))
-    elif operation == 'redistribute':
-        if len(arrays) != 1:
-            raise ValueError('Redistribute requires one operand')
-        target = stack.enter_context(rio.open(p['reference']))
-        inspect(target)
-        if target.transform.b or target.transform.d or target.transform.a <= 0 or target.transform.e >= 0:
-            raise ValueError('Invalid target grid')
-        guard_pixels(target.width*target.height, positive_integer(p.get('max_pixels', 50000000)), f'Target grid ({target.width} x {target.height})', way_out='Choose a coarser reference grid')
-        guard_pixels(target.width*target.height, positive_integer(p.get('max_elements', 10000000)), f'Target grid ({target.width} x {target.height})', param='max_elements', way_out='Choose a coarser reference grid')
-        return dict(details, **redistribute(ds, target, arrays[0], p, stage, budget))
     else:
         raise ValueError('Unknown numerical operation')
     return dict(details, **write(stage, 'result.tif', out, ds, p))
