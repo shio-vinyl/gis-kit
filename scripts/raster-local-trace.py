@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # /// script
-# dependencies = ['pillow>=9.1', 'numpy>=1.24', 'opencv-python', 'scikit-image', 'shapely>=2.0']
+# dependencies = ['pillow>=9.1', 'numpy>=1.24', 'opencv-python', 'scipy', 'scikit-image', 'shapely>=2.0']
 # ///
-"""Local preprocessing -> skeleton candidates. Never edits the annotation graph."""
+"""Trace local line candidates between explicit seeds or list legacy skeleton segments. Never edits the annotation graph."""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from skimage.morphology import skeletonize
 from shapely.geometry import LineString
-from _budget import check_image
+from _budget import check_image, require
 from _raster_preprocess import crop_aid
 
 
@@ -84,13 +84,19 @@ def route(adjacency, start, end, snap):
     return result[::-1],{'start_distance':da,'end_distance':db,'warning':'Shortest skeleton route only; junction choices need visual confirmation'}
 
 
-def run(image,output,bounds,preprocess='gray',threshold=None,min_length=8,simplify=.5,start=None,end=None,snap=3):
+def run(image,output,bounds,preprocess='gray',threshold=None,min_length=8,simplify=.5,start=None,end=None,snap=3,method=None):
     t=time.perf_counter()
     if min_length<0 or not math.isfinite(min_length) or simplify<0 or not math.isfinite(simplify) or snap<0 or not math.isfinite(snap):
         raise ValueError('Length, simplification and snap must be finite nonnegative values')
     if (start is None)!=(end is None):raise ValueError('Both route seeds are required')
     if start is not None and any(not math.isfinite(v) for p in (start,end) for v in p):raise ValueError('Seeds must be finite')
     if threshold is not None and not 0<=threshold<=255:raise ValueError('threshold must be in [0,255]')
+    if method is None:
+        method = 'se2' if start is not None and threshold is None else 'skeleton'
+    if method not in ('se2', 'skeleton'):
+        raise ValueError('Unknown trace method')
+    if method == 'se2' and (start is None or threshold is not None):
+        raise ValueError('SE(2) requires both seeds and uses continuous imagery without --threshold')
     left,top,right,bottom=bounds
     with Image.open(image) as im:
         check_image(image,im.width,im.height,bytes_per_pixel=4)  # a crop still decodes the whole image
@@ -98,14 +104,35 @@ def run(image,output,bounds,preprocess='gray',threshold=None,min_length=8,simpli
         if (right-left)*(bottom-top)>1000000:raise ValueError('Local tool limited to one million pixels')
         original=im.crop(bounds).convert('RGB')
         aid=crop_aid(im,bounds,preprocess).convert('L')
-    gray=np.asarray(aid)
-    actual,mask=cv2.threshold(gray,0 if threshold is None else threshold,255,cv2.THRESH_BINARY_INV | (cv2.THRESH_OTSU if threshold is None else 0))
-    skeleton=skeletonize(mask>0)
-    adjacent=graph(skeleton)
-    candidates=paths(adjacent);route_info=None
-    if start is not None:
-        selected,route_info=route(adjacent,[start[0]-left,start[1]-top],[end[0]-left,end[1]-top],snap)
-        candidates=[selected]
+    gray = np.asarray(aid)
+    actual = route_info = None
+    diagnostics = {}
+    if method == 'se2':
+        from _trace_se2 import trace
+
+        # Dense arrays for eight response fields, sixteen distances/parents,
+        # and the planar lower bound. The A* queue varies with the image.
+        require(gray.size * 192, basis='orientation_lattice_arrays', input=image)
+        selected, strength, route_info = trace(
+            gray, (start[0] - left, start[1] - top), (end[0] - left, end[1] - top), snap,
+        )
+        candidates = [selected]
+        diagnostics['ridge-response.png'] = Image.fromarray(np.uint8(np.rint(strength * 255)))
+    else:
+        actual, mask = cv2.threshold(
+            gray, 0 if threshold is None else threshold, 255,
+            cv2.THRESH_BINARY_INV | (cv2.THRESH_OTSU if threshold is None else 0),
+        )
+        skeleton = skeletonize(mask > 0)
+        adjacent = graph(skeleton)
+        if start is None:
+            candidates = paths(adjacent)
+        else:
+            selected, route_info = route(adjacent, [start[0] - left, start[1] - top],
+                                         [end[0] - left, end[1] - top], snap)
+            candidates = [selected]
+        diagnostics['mask.png'] = Image.fromarray(mask)
+        diagnostics['skeleton.png'] = Image.fromarray(np.uint8(skeleton) * 255)
     items=[];omitted=0
     for points in candidates:
         if len(points)<2:continue
@@ -114,12 +141,16 @@ def run(image,output,bounds,preprocess='gray',threshold=None,min_length=8,simpli
         if line.length<min_length and start is None:omitted+=1;continue
         reduced=line.simplify(simplify,preserve_topology=True)
         # Closed and open candidates retain endpoint identities; no contour fitting.
+        endpoints = ({'start_degree': len(adjacent[points[0]]), 'end_degree': len(adjacent[points[-1]])}
+                     if method == 'skeleton' else {})
         items.append({'id':f'L{len(items)+1:03d}','geometry':{'type':'polyline','coordinates':list(reduced.coords)},
-                      'length_pixels':line.length,'start_degree':len(adjacent[points[0]]),'end_degree':len(adjacent[points[-1]]),
-                      'status':'program_trace_candidate'})
+                      'length_pixels':line.length, **endpoints, 'status':'program_trace_candidate'})
     out=Path(output);out.mkdir(parents=True,exist_ok=False)
     original.save(out/'original.png');aid.save(out/'enhanced.png')
-    Image.fromarray(mask).save(out/'mask.png');Image.fromarray(np.uint8(skeleton)*255).save(out/'skeleton.png')
+    hashes = {}
+    for name, diagnostic in diagnostics.items():
+        diagnostic.save(out / name)
+        hashes[f'{Path(name).stem.replace("-", "_")}_sha256'] = hashlib.sha256((out / name).read_bytes()).hexdigest()
     # Render all candidate IDs locally, but return no coordinate dump to the agent.
     overlay=original.copy();draw=ImageDraw.Draw(overlay)
     labeled=original.copy();label_draw=ImageDraw.Draw(labeled)
@@ -137,26 +168,32 @@ def run(image,output,bounds,preprocess='gray',threshold=None,min_length=8,simpli
     record={'source_sha256':h.hexdigest(),'bounds_pixel_edges':bounds,'coordinate_space':'original pixel centers; not geographic coordinates',
             'preprocess':preprocess,'implementation_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             'preprocess_implementation_sha256':hashlib.sha256(Path(__file__).with_name('_raster_preprocess.py').read_bytes()).hexdigest(),
-            'mask_sha256':hashlib.sha256((out/'mask.png').read_bytes()).hexdigest(),
-            'skeleton_sha256':hashlib.sha256((out/'skeleton.png').read_bytes()).hexdigest(),
-            'threshold':actual,'threshold_method':'otsu' if threshold is None else 'fixed',
+            **hashes, 'method': method, 'threshold': actual,
+            'threshold_method': (None if method == 'se2' else 'otsu' if threshold is None else 'fixed'),
             'simplification_pixels':simplify,'min_length_pixels':min_length,'omitted_short_paths':omitted,
             'route':route_info,'seeds_original_pixels':{'start':start,'end':end},
-            'paths':items,'cli_seconds':time.perf_counter()-t,
-            'warning':'Skeleton can follow hatching/text or merge nearby shores. No density closing, hole filling, endpoint bridging or automatic patch adoption.',
-            'provenance':'Adapted graph tracing pattern from user atlas extract_boundaries.py; atlas-specific semantic masks and density thresholds excluded'}
+            'paths':items,
+            'warning': ('The image-based route can cross weak or missing ink. Candidate requires visual review.'
+                        if method == 'se2' else 'Skeleton can follow hatching/text or merge nearby shores. No density closing, hole filling, endpoint bridging or automatic patch adoption.'),
+            'provenance': ('Multiscale Gaussian derivative response and discrete SE(2) minimum path'
+                           if method == 'se2' else 'Adapted graph tracing pattern from user atlas extract_boundaries.py; atlas-specific semantic masks and density thresholds excluded')}
+    if method == 'se2':
+        record['route_implementation_sha256'] = hashlib.sha256(Path(__file__).with_name('_trace_se2.py').read_bytes()).hexdigest()
+    else:
+        record['cli_seconds'] = time.perf_counter() - t
     (out/'candidates.json').write_text(json.dumps(record,ensure_ascii=False,allow_nan=False),encoding='utf-8')
-    return {'directory':str(out.resolve()),'paths':len(items),'threshold':actual,'cli_seconds':record['cli_seconds'],'route':route_info}
+    return {'directory':str(out.resolve()),'paths':len(items),'threshold':actual,'cli_seconds':time.perf_counter() - t,'route':route_info}
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('image');p.add_argument('output');p.add_argument('--bounds',nargs=4,type=int,required=True)
     p.add_argument('--preprocess',choices=['gray','autocontrast','neutral-ink','palette-denoise'],default='gray')
+    p.add_argument('--method', choices=('se2', 'skeleton'), help='Default: SE(2) with paired seeds, skeleton without seeds or with an explicit threshold')
     p.add_argument('--threshold',type=float);p.add_argument('--min-length',type=float,default=8);p.add_argument('--simplify',type=float,default=.5)
     p.add_argument('--start',nargs=2,type=float);p.add_argument('--end',nargs=2,type=float);p.add_argument('--snap',type=float,default=3)
     args=p.parse_args()
-    try:print(json.dumps(run(args.image,args.output,args.bounds,args.preprocess,args.threshold,args.min_length,args.simplify,args.start,args.end,args.snap)))
+    try:print(json.dumps(run(args.image,args.output,args.bounds,args.preprocess,args.threshold,args.min_length,args.simplify,args.start,args.end,args.snap,args.method)))
     except (ValueError,OSError) as exc:p.exit(2,f'Error: {exc}\n')
 
 if __name__=='__main__':

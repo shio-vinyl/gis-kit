@@ -51,3 +51,74 @@ class Trace(unittest.TestCase):
             with self.assertRaises(ValueError):T.run(image,root/'bad',[20,20,50,80],start=[float('nan'),20],end=[30,40])
 
 if __name__=='__main__':unittest.main()
+
+
+def candidate(directory):
+    record = json.loads((directory / 'candidates.json').read_text(encoding='utf-8'))
+    path, = record['paths']
+    assert path['status'] == 'program_trace_candidate'
+    return record, T.LineString(path['geometry']['coordinates'])
+
+
+def test_crossing_and_nearby_shore_with_short_ink_gap(tmp_path):
+    image = tmp_path / 'banks.png'
+    im = Image.new('L', (220, 130), 240)
+    draw = ImageDraw.Draw(im)
+    draw.line([(15, 60), (202, 60)], fill=45, width=3)
+    draw.line([(15, 69), (202, 69)], fill=33, width=3)
+    draw.rectangle((100, 57, 104, 62), fill=240)
+    draw.line([(55, 38), (91, 69), (160, 69), (179, 58), (192, 45)], fill=25, width=3)
+    draw.line([(82, 27), (131, 98)], fill=25, width=3)
+    im.save(image)
+    seeds = {'start': [19, 60], 'end': [198, 60]}
+    bounds = [5, 5, 215, 120]
+    T.run(image, tmp_path / 'se2', bounds, **seeds)
+    T.run(image, tmp_path / 'skeleton', bounds, method='skeleton', **seeds)
+    _, new = candidate(tmp_path / 'se2')
+    _, old = candidate(tmp_path / 'skeleton')
+    expected = T.LineString([seeds['start'], seeds['end']])
+    assert new.hausdorff_distance(expected) <= 1
+    assert old.hausdorff_distance(expected) >= 8
+
+
+def test_seeded_path_crosses_text_and_missing_ink(tmp_path):
+    import pytest
+
+    image = tmp_path / 'occlusion.png'
+    im = Image.new('L', (220, 130), 240)
+    draw = ImageDraw.Draw(im)
+    draw.line([(20, 65), (200, 65)], fill=55, width=3)
+    draw.rectangle((90, 61, 128, 68), fill=240)
+    draw.text((76, 54), 'HAMBURG', fill=30)
+    draw.line([(83, 33), (125, 96)], fill=25, width=2)
+    im.save(image)
+    bounds = [0, 0, 220, 130]
+    seeds = {'start': [22, 65], 'end': [198, 65]}
+    with pytest.raises(ValueError, match='disconnected'):
+        T.run(image, tmp_path / 'skeleton', bounds, method='skeleton', **seeds)
+    with pytest.raises(ValueError, match='both seeds'):
+        T.run(image, tmp_path / 'unseeded', bounds, method='se2')
+    T.run(image, tmp_path / 'se2', bounds, **seeds)
+    record, line = candidate(tmp_path / 'se2')
+    assert record['route']['heading_bins'] == 16
+    assert record['threshold'] is None
+    assert record['ridge_response_sha256']
+    assert line.hausdorff_distance(T.LineString([seeds['start'], seeds['end']])) <= 7
+
+
+def test_real_scan_stays_on_selected_bank(tmp_path):
+    import pytest
+
+    # Unmarked Original panel of the repository's Tan Qixiang atlas example.
+    # Independent bank checkpoints in source-pixel coordinates bracket the grid crossing.
+    image = SCRIPTS.parent / 'assets/vectorization/local-revision.png'
+    bounds = [0, 190, 257, 412]
+    seeds = {'start': [10, 362], 'end': [235, 245]}
+    expected = T.LineString([(11, 363), (20, 337), (32, 315), (50, 305), (76, 303),
+                             (100, 309), (133, 302), (157, 288), (180, 261),
+                             (202, 242), (220, 240), (235, 245)])
+    with pytest.raises(ValueError, match='Seed too far from skeleton'):
+        T.run(image, tmp_path / 'skeleton', bounds, method='skeleton', **seeds)
+    T.run(image, tmp_path / 'se2', bounds, **seeds)
+    _, line = candidate(tmp_path / 'se2')
+    assert line.hausdorff_distance(expected) <= 6

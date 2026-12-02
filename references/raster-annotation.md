@@ -86,4 +86,13 @@ python3 gis-kit/scripts/raster-annotate.py feedback /tmp/map-run PACK_ID /tmp/fe
 
 仅在疑难局部生成一个辅助版本，同时查看原图；处理在原分辨率裁剪与 halo 上进行，随后缩放。局部增强随裁剪范围变化，放大不增加原始证据；已有小范围对照未证明温和增强有稳定优势。具体参数查 `--help` 与 `_raster_preprocess.py`，不在文档复制默认数值。
 
-用户明确要求程序追线时才使用独立 `raster-local-trace.py --help`：输出骨架候选及其 hash/参数，不写回主标注。最短路可能走错语义路径；不自动闭合、补边或组面，不能冒称模型原生绘制。
+用户明确要求程序追线时使用独立的 `raster-local-trace.py`。给出裁剪窗口及原图像素中心坐标的起点和终点，例如：
+
+```bash
+python raster-local-trace.py scan.png trace-review --bounds 100 250 700 750 \
+  --start 155 444 --end 651 384
+```
+
+默认的种子追踪用多尺度暗脊响应与 16 个方向的曲率代价，在窗口内求离散 SE(2) 全局最小代价路径。可选非生成式预处理。起终点必须在窗口内且有足够的脊线证据，`--snap` 控制吸附距离。窗口最多 100 万像素。输出仅为 `program_trace_candidate`，用 `ridge-response.png` 和原图叠加核对弱墨、断墨和同向干扰处。路径可能经过无墨像素，仍需人工审阅。候选 JSON 保存方向格网、脊线尺度、代价、吸附、方法版本和哈希。运行耗时只在 SE(2) 的 CLI 摘要中报告。
+
+`--method skeleton` 保留阈值与骨架流程，也用于未给种子或显式设定 `--threshold` 的既有调用。两种方法均不修改主标注。
