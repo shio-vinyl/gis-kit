@@ -257,6 +257,6 @@ def test_transfer_uses_original_geometry_and_cli_hashes_modules(tmp_path):
     a.to_file(src)
     b.to_file(dst)
     run(tmp_path, 'frechet', 'match', src, params(), dst)
-    record = json.loads((tmp_path / 'frechet' / 'record.json').read_text())
+    record = json.loads((tmp_path / 'frechet' / 'record.json').read_text(encoding='utf-8'))
     assert record['status'] == 'hold'
     assert {'_frechet.py', '_conflation_topology.py'} <= set(record['implementation_sha256'])
