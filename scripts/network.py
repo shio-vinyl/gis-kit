@@ -7,6 +7,7 @@ import time
 import geopandas as gpd
 import numpy as np
 import networkx as nx
+from scipy.spatial import cKDTree
 from shapely.geometry import Point, MultiLineString
 from shapely.ops import substring
 from _daily import stable, number
@@ -55,10 +56,19 @@ def snap(points,key,coordinates,crs,factor,limit):
     stable(points,key)
     if points.crs is None or not points.geom_type.eq('Point').all() or points.geometry.is_empty.any() or not points.geometry.is_valid.all() or points.geometry.has_z.any():raise ValueError('Georeferenced points required')
     points=reproject(points,crs,purpose='measure');nodes=sorted(coordinates);xy=np.array([coordinates[n] for n in nodes]);rows=[]
-    if len(points)*len(nodes)>10000000:raise ValueError('Node-snap comparison guard exceeded')
-    for _,r in points.assign(_key=points[key].astype(str)).sort_values('_key').iterrows():
-        d=np.hypot(xy[:,0]-r.geometry.x,xy[:,1]-r.geometry.y)*factor;i=int(np.argmin(d))
-        rows.append(dict(source_id=r['_key'],node=nodes[i] if d[i]<=limit else None,snap_m=float(d[i])))
+    tree = cKDTree(xy.reshape(-1, 2))
+    for _, r in points.assign(_key=points[key].astype(str)).sort_values('_key').iterrows():
+        if not nodes:
+            rows.append(dict(source_id=r['_key'], node=None, snap_m=None))
+            continue
+        point = (r.geometry.x, r.geometry.y)
+        distance, index = tree.query(point)
+        # cKDTree may return any equidistant node. Restore the node-ID tie rule.
+        candidates = tree.query_ball_point(point, np.nextafter(distance, np.inf))
+        distance, index = min((np.hypot(*(xy[i] - point)) * factor, i)
+                              for i in set(candidates) | {int(index)})
+        rows.append(dict(source_id=r['_key'], node=nodes[index] if distance <= limit else None,
+                         snap_m=float(distance)))
     return rows
 
 

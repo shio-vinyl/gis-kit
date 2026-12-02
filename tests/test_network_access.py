@@ -202,3 +202,43 @@ def test_known_detour_unknown_shortcut():
     assert d['od'][0]['cost']>110 and d['od'][0]['possible_cost']==100
     p['budget']=130
     assert run((e,o,f,p,a,b))[2]['od'][0]['status']=='covered'
+
+
+def test_multiple_attachments_keep_confirmed_and_possible_paths_separate():
+    edges, origins, facilities, p, areas, barriers = fixture()
+    edges.loc[1] = ['near', '["x","y"]', 'both', 'unknown', '0', 3.6,
+                    LineString([(0, 2), (100, 2)])]
+    edges.set_crs(32630, inplace=True)
+    origins.geometry = [Point(20, 2), Point(80, 2)]
+    facilities = facilities.iloc[:1].copy()
+    facilities.geometry = [Point(60, 2)]
+    p.update(budget=44, facility_sets={'all': ['f1']})
+    def analyze_mode(mode):
+        return analyze(edges, origins, facilities, dict(p, query=mode), areas, barriers)[2]
+    full = analyze_mode('full')
+    row = full['od'][0]
+    assert (row['status'], row['cost'], row['possible_cost']) == ('covered', 44, 40)
+    assert set(row['connector_keys']).isdisjoint(row['possible_connector_keys'])
+    covered = analyze_mode('coverage')
+    assert covered['search_direction'] == 'reverse'
+    assert covered['od'] == full['od']
+    p['budget'] = 39
+    bounded = analyze_mode('coverage')
+    assert bounded['od'][0]['cost'] is bounded['od'][0]['possible_cost'] is None
+    assert bounded['coverage'] == analyze_mode('full')['coverage']
+
+
+def test_index_comparison_guard_ignores_far_barriers():
+    e, o, f, p, a, b = fixture()
+    b = gpd.GeoDataFrame(dict(level=['0'] * 100, access=['blocked'] * 100),
+                         geometry=[Point(2000, i) for i in range(100)], crs=e.crs)
+    assert analyze(e, o, f, dict(p, max_comparisons=8), a, b)[2]['od'][0]['cost'] == 47
+
+
+def test_endpoint_snap_node_id_tie_and_inclusive_limit():
+    _, origins, _, _, _, _ = fixture()
+    points = origins.iloc[:1].copy()
+    points.geometry = [Point(0, 0)]
+    nodes = {'z': (-1, 0), 'a': (1, 0), 'b': (1, 0)}
+    assert N.snap(points, 'id', nodes, points.crs, 1, 1)[0]['node'] == 'a'
+    assert N.snap(points, 'id', nodes, points.crs, 1, .99)[0]['node'] is None

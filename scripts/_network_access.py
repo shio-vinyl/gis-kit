@@ -7,9 +7,12 @@ import json
 import math
 
 import geopandas as gpd
-import networkx as nx
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, connected_components
+from shapely import STRtree
 import pandas as pd
-from shapely.geometry import LineString, MultiLineString, Point
+from shapely.geometry import LineString, MultiLineString, Point, box
 from shapely.ops import substring, unary_union
 
 from _core import reproject
@@ -58,9 +61,12 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                'cost_assumptions', 'travel_mode', 'origin_id', 'facility_id',
                'point_level', 'snap_m', 'budget', 'connector_speed_kmh',
                'demand_weight', 'facility_sets', 'max_pairs', 'max_comparisons',
-               'access_assumptions'}
+               'access_assumptions', 'query'}
     if set(p) - allowed:
         raise ValueError('Unknown access-network parameter')
+    query = p.get('query', 'full')
+    if query not in {'full', 'coverage'}:
+        raise ValueError('query must be full or coverage')
     if p['topology'] != 'source_vertices':
         raise ValueError('Unsupported topology')
     if (p['mode'] not in ('shortest', 'fastest') or
@@ -116,18 +122,28 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                              level=level, access=access, direction=direction,
                              speed=road_speed, geometry=line, cuts={0.: 'source:'+nodes[i], 1.: 'source:'+nodes[i+1]}))
     comparisons = int(p.get('max_comparisons', 2000000))
-    if comparisons < 1 or (len(base) * (len(origins)+len(facilities)+len(barriers)) +
-                           (len(origins)+len(facilities)) * (len(areas)+len(barriers))) > comparisons:
+    if comparisons < 1:
         raise ValueError('Access comparison guard exceeded')
-    # Obstacles constrain both road travel and off-network connectors. A barrier
-    # touching a segment closes that complete source segment (conservative).
+    barrier_tree = STRtree(barriers.geometry)
+    barrier_rows = list(barriers.itertuples(index=False))
+    segment_tree = STRtree([s['geometry'] for s in base])
+
+    def nearby(tree, geometry):
+        nonlocal comparisons
+        hits = tree.query(geometry)
+        comparisons -= len(hits)
+        if comparisons < 0:
+            raise ValueError('Access comparison guard exceeded')
+        return hits
+
     def constrained(line, level, initial):
         result = initial
-        for _, b in barriers.iterrows():
-            if str(b['level']) == level and line.intersects(b.geometry):
-                if b['access'] == 'blocked':
+        for i in nearby(barrier_tree, line):
+            b = barrier_rows[i]
+            if str(b.level) == level and line.intersects(b.geometry):
+                if b.access == 'blocked':
                     return 'blocked'
-                if b['access'] == 'unknown' and result != 'blocked':
+                if b.access == 'unknown' and result != 'blocked':
                     result = 'unknown'
         return result
 
@@ -144,9 +160,11 @@ def analyze(edges, origins, facilities, p, areas, barriers):
         result = []
         for _, r in points.assign(_key=points[key].astype(str)).sort_values('_key').iterrows():
             level = text_id(r[p['point_level']]); candidates = []
-            # Nearest eligible segment on the declared level; blocked streets
-            # are ineligible. Unknown streets remain possible, never confirmed.
-            for i, s in enumerate(base):
+            point = r.geometry
+            radius = limit / factor
+            bounds = box(point.x-radius, point.y-radius, point.x+radius, point.y+radius)
+            for i in nearby(segment_tree, bounds):
+                s = base[i]
                 if s['level'] != level or s['access'] == 'blocked':
                     continue
                 t = s['geometry'].project(r.geometry, normalized=True)
@@ -156,6 +174,7 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                     candidates.append((distance, s['id'], i, t, foot))
             node, distance, status, cost = None, None, 'unknown', None
             reason = 'no_eligible_segment_within_limit'
+            options = []
             for distance0, _, i, t, foot in sorted(candidates):
                 s = base[i]
                 connector = LineString([r.geometry, foot]) if distance0 else r.geometry
@@ -179,22 +198,38 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                     node = 'split:' + s['id'] + ':' + float(t).hex()
                     s['cuts'][t] = node; coords[node] = (foot.x, foot.y)
                 distance = distance0
-                status = permission
+                status = 'unknown' if s['access'] == 'unknown' else permission
                 cost = distance if p['mode'] == 'shortest' else distance/(speed/3.6)
                 reason = 'reviewed_connector' if status == 'allowed' else 'access_unknown'
+                ident = json.dumps([kind, r['_key'], s['id']], separators=(',', ':'))
+                option = dict(id=ident, node=node, segment_id=s['id'], snap_m=distance,
+                              access=status, connector_cost=cost, reason=reason)
+                options.append(option)
                 if distance:
-                    connectors.append(dict(id=kind+':'+r['_key'], source_id=r['_key'], kind=kind,
+                    connectors.append(dict(id=ident, source_id=r['_key'], kind=kind,
                                            node=node, access=status, length_m=distance, cost=cost,
                                            geometry=connector))
-                break
-            result.append(dict(source_id=r['_key'], node=node, snap_m=distance,
-                               access=status, connector_cost=cost, reason=reason))
+            first = options[0] if options else dict(node=None, snap_m=None, access='unknown',
+                                                     connector_cost=None, reason=reason)
+            result.append(dict(source_id=r['_key'], **first, candidates=options))
         return result
 
     osnap = attach(origins, p['origin_id'], 'origin')
     fsnap = attach(facilities, p['facility_id'], 'facility')
-    confirmed, possible = nx.MultiDiGraph(), nx.MultiDiGraph()
-    confirmed.add_nodes_from(coords); possible.add_nodes_from(coords)
+    road_nodes = list(coords)
+    terminals = [(kind, row['source_id']) for kind, rows in [('origin', osnap), ('facility', fsnap)]
+                 for row in rows]
+    indices = {node: i for i, node in enumerate(road_nodes + terminals)}
+    known_edges, possible_edges = {}, {}
+
+    def add(a, b, cost, key, access):
+        pair = (indices[a], indices[b])
+        for graph in ([known_edges, possible_edges] if access == 'allowed' else
+                      [possible_edges] if access == 'unknown' else []):
+            value = (cost, key)
+            if pair not in graph or value < graph[pair]:
+                graph[pair] = value
+
     arcs = {}
     for s in base:
         cuts = sorted(s['cuts'].items())
@@ -210,46 +245,79 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                 arcs[k] = dict(id=k, u=a, v=b, edge_id=s['edge_id'], level=s['level'],
                                access=s['access'], cost=cost, length_m=line.length*factor,
                                geometry=LineString(list(line.coords)[::-1]) if reverse else line)
-                if s['access'] != 'blocked':
-                    possible.add_edge(a, b, key=k, cost=cost)
-                if s['access'] == 'allowed':
-                    confirmed.add_edge(a, b, key=k, cost=cost)
+                add(a, b, cost, k, s['access'])
+
+    options = {}
+    for terminal, row in zip(terminals, osnap + fsnap):
+        for candidate in row['candidates']:
+            options[candidate['id']] = candidate
+            ends = (terminal, candidate['node']) if terminal[0] == 'origin' else (candidate['node'], terminal)
+            add(*ends, candidate['connector_cost'], candidate['id'], candidate['access'])
+
+    def matrix(edges):
+        rows, cols = zip(*edges) if edges else ([], [])
+        return csr_matrix(([v[0] for v in edges.values()], (rows, cols)),
+                          shape=(len(indices), len(indices)))
+
+    known, possible = matrix(known_edges), matrix(possible_edges)
+
+    def path_keys(predecessors, source, target, edges):
+        result = []
+        while target != source:
+            parent = predecessors[target]
+            pair = (target, parent) if reverse else (parent, target)
+            result.append(edges[pair][1])
+            target = parent
+        return result if reverse else result[::-1]
+
     routes, od, service = [], [], []
-    for o in osnap:
-        known_dist, paths = (nx.single_source_dijkstra(confirmed, o['node'], weight='cost')
-                             if o['node'] is not None and o['access'] == 'allowed' else ({}, {}))
-        maybe = (nx.single_source_dijkstra_path_length(possible, o['node'], weight='cost')
-                 if o['node'] is not None else {})
-        for f in fsnap:
-            net = known_dist.get(f['node']) if f['access'] == 'allowed' else None
-            optimistic = maybe.get(f['node'])
-            access_cost = ((o['connector_cost'] + f['connector_cost'])
-                           if o['node'] is not None and f['node'] is not None else None)
-            cost = net + access_cost if net is not None else None
-            lower = optimistic + access_cost if optimistic is not None else None
+    reverse = query == 'coverage' and len(fsnap) < len(osnap)
+    sources, targets = (fsnap, osnap) if reverse else (osnap, fsnap)
+    source_kind, target_kind = ('facility', 'origin') if reverse else ('origin', 'facility')
+    if reverse:
+        known = known.T.tocsr()
+        possible = possible.T.tocsr()
+    cutoff = budget if query == 'coverage' else np.inf
+    for start in sources:
+        source = indices[source_kind, start['source_id']]
+        distances, predecessors = dijkstra(known, indices=source, limit=cutoff, return_predecessors=True)
+        lower_bounds, lower_predecessors = dijkstra(possible, indices=source, limit=cutoff, return_predecessors=True)
+        for end in targets:
+            o, f = (end, start) if reverse else (start, end)
+            target = indices[target_kind, end['source_id']]
+            cost = float(distances[target]) if np.isfinite(distances[target]) else None
+            lower = float(lower_bounds[target]) if np.isfinite(lower_bounds[target]) else None
+            attached = bool(o['candidates'] and f['candidates'])
             status = ('covered' if cost is not None and cost <= budget else
-                      'unknown' if access_cost is None or (lower is not None and lower <= budget) else
-                      'uncovered')
-            keys = []
-            if net is not None:
-                path = paths[f['node']]
-                keys = [min(confirmed[a][b], key=lambda k: (arcs[k]['cost'], k))
-                        for a, b in zip(path, path[1:])]
-                if not math.isclose(sum(arcs[k]['cost'] for k in keys), net, rel_tol=1e-12, abs_tol=1e-8):
-                    raise ValueError('Route cost readback mismatch')
-                if keys:
-                    routes.append(dict(id=o['source_id']+':'+f['source_id'], origin_id=o['source_id'],
-                                       facility_id=f['source_id'], cost=cost, network_cost=net,
-                                       edge_keys=json.dumps(keys), geometry=MultiLineString([arcs[k]['geometry'] for k in keys])))
+                      'unknown' if not attached or (lower is not None and lower <= budget) else 'uncovered')
+            path = path_keys(predecessors, source, target, known_edges) if cost is not None else []
+            optimistic = path_keys(lower_predecessors, source, target, possible_edges) if lower is not None else []
+            keys = path[1:-1]
+            known_connectors = [path[0], path[-1]] if path else []
+            possible_connectors = [optimistic[0], optimistic[-1]] if optimistic else []
+            selected = known_connectors or possible_connectors
+            access_cost = (sum(options[k]['connector_cost'] for k in selected) if selected else
+                           o['connector_cost'] + f['connector_cost'] if attached else None)
+            net = math.fsum(arcs[k]['cost'] for k in keys) if path else None
+            if path and not math.isclose(net + access_cost, cost, rel_tol=1e-12, abs_tol=1e-8):
+                raise ValueError('Route cost readback mismatch')
+            if keys and query == 'full':
+                routes.append(dict(id=o['source_id']+':'+f['source_id'], origin_id=o['source_id'],
+                                   facility_id=f['source_id'], cost=cost, network_cost=net,
+                                   edge_keys=json.dumps(keys), geometry=MultiLineString([arcs[k]['geometry'] for k in keys])))
             od.append(dict(origin_id=o['source_id'], facility_id=f['source_id'], status=status,
-                           cost=cost, network_cost=net, connector_cost=access_cost,
-                           possible_cost=lower, edge_keys=keys, within_budget=status == 'covered'))
+                           cost=cost, network_cost=net, connector_cost=access_cost, connector_keys=known_connectors,
+                           possible_cost=lower, possible_connector_keys=possible_connectors,
+                           possible_edge_keys=optimistic[1:-1], edge_keys=keys, within_budget=status == 'covered'))
+        if query == 'coverage':
+            continue
         for k, arc in arcs.items():
-            remain = budget - known_dist.get(arc['u'], math.inf) - (o['connector_cost'] or 0)
+            remain = budget - distances[indices[arc['u']]]
             if arc['access'] == 'allowed' and remain > 0:
                 fraction = min(1., remain/arc['cost'])
-                service.append(dict(id=o['source_id']+':'+k, origin_id=o['source_id'], edge_key=k,
+                service.append(dict(id=start['source_id']+':'+k, origin_id=start['source_id'], edge_key=k,
                                     fraction=fraction, geometry=substring(arc['geometry'], 0, fraction, normalized=True)))
+    od.sort(key=lambda row: (row['origin_id'], row['facility_id']))
     weights = None
     if p.get('demand_weight'):
         weights = {str(r[p['origin_id']]): number(r[p['demand_weight']]) for _, r in origins.iterrows()}
@@ -278,11 +346,11 @@ def analyze(edges, origins, facilities, p, areas, barriers):
                            coverage_rate=totals['covered']/total if total else None,
                            possible_coverage_rate=(totals['covered']+totals['unknown'])/total if total else None)
         coverage[name] = summary
-    details = dict(od=od, coverage=coverage, origin_snaps=osnap, facility_snaps=fsnap,
+    details = dict(query=query, search_direction='reverse' if reverse else 'forward', od=od, coverage=coverage, origin_snaps=osnap, facility_snaps=fsnap,
                    units='metres' if p['mode'] == 'shortest' else 'seconds',
                    demand_status='provided' if weights is not None else 'not_provided',
-                   weak_components=nx.number_weakly_connected_components(confirmed),
-                   snap_rule='nearest nonblocked segment on declared level; reviewed envelope; distance included',
+                   weak_components=int(connected_components(known[:len(coords), :len(coords)], directed=True, connection='weak', return_labels=False)),
+                   snap_rule='all nonblocked projections on declared level; reviewed envelope; distance included',
                    topology='source vertex identities; geometric crossings never imply connections',
                    barrier_rule='any intersection closes or makes unknown the entire source vertex segment',
                    turns='not modelled', service_geometry='origin-outbound reachable lines; no service polygons')
