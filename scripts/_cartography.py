@@ -105,22 +105,19 @@ def generalize(frame,p):
             mapping.append({'derived_id':oid,'source_ids':ids,'source_area_m2':sum(sub.area)*factor**2,'output_area_m2':geom.area*factor**2,'max_displacement_m':max(g.hausdorff_distance(geom) for g in sub.geometry)*factor})
         return gpd.GeoDataFrame(rows,geometry='geometry',crs=work.crs),{'status':'candidate','adopted':False,'mapping':mapping,'protected_ids':sorted(protected),'semantics':'single-link groups; polygon exact union retains gaps as multipart and existing holes'}
     if method=='regularize_buildings':
-        if not work.geom_type.isin(['Polygon','MultiPolygon']).all():raise ValueError('Buildings require polygons')
-        limit=positive(p,'max_displacement_m',True); area=positive(p,'max_area_change_m2',True)
-        out=work.copy(); reasons=[]
-        for i,g in enumerate(work.geometry):
-            candidate=g.minimum_rotated_rectangle; reason='envelope_candidate'
-            if str(work.iloc[i][key]) in protected or g.geom_type!='Polygon' or len(g.interiors):candidate=g;reason='protected_hole_or_multipart'
-            if g.hausdorff_distance(candidate)*factor>limit or abs(candidate.area-g.area)*factor**2>area:candidate=g;reason='impact_limit'
-            # Reject new overlap or changes to any shared edge: coverage simplification is a separate existing operation.
-            for j in work.sindex.query(candidate):
-                if i!=j and (candidate.intersection(work.geometry.iloc[j]).area>g.intersection(work.geometry.iloc[j]).area+1e-12 or (g.boundary.intersection(work.geometry.iloc[j].boundary).length>0 and not candidate.equals(g))):candidate=g;reason='neighbor_conflict';break
-            out.at[i,out.geometry.name]=candidate;reasons.append({'id':str(work.iloc[i][key]),'reason':reason})
-        # Pairwise candidates can overlap even when neither overlaps the other's original.
-        for i,g in enumerate(out.geometry):
-            for j in out.sindex.query(g):
-                if j>i and g.intersection(out.geometry.iloc[j]).area>work.geometry.iloc[i].intersection(work.geometry.iloc[j]).area+1e-12:raise ValueError('Regularized candidates conflict')
-        return out,{'status':'candidate','adopted':False,'impacts':impacts(work,out,factor,key),'decisions':reasons,'method':'bounded minimum rotated rectangle; holes/multipart/shared edges protected'}
+        from _building import regularize
+
+        if not work.geom_type.isin(['Polygon','MultiPolygon']).all():
+            raise ValueError('Buildings require polygons')
+        limit = positive(p, 'max_displacement_m', True)
+        area = positive(p, 'max_area_change_m2', True)
+        fitted, decisions = regularize(
+            work.geometry.to_numpy(), work[key].astype(str), protected, limit, area, factor,
+        )
+        out = work.copy()
+        out.geometry = fitted
+        return out, {'status': 'candidate', 'adopted': False, 'impacts': impacts(work, out, factor, key),
+                     'decisions': decisions, 'method': 'bounded dominant-axis fitting with local neighbor fallback'}
     if method=='thin_network':
         if not work.geom_type.eq('LineString').all():raise ValueError('Network requires simple line features and explicit node fields')
         u,v=p['from'],p['to']; priority=pd.to_numeric(work[p['priority']],errors='raise')

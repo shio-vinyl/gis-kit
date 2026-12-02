@@ -44,7 +44,7 @@ def test_areas_boundaries_coast_and_manifest(units, tmp_path):
     boundaries = read(out, 'boundaries.geojson')['features']
     assert [(f['properties']['a'], f['properties']['b']) for f in boundaries] == [('A', 'B')]
     shared = shape(boundaries[0]['geometry'])
-    # Coordinates sit on a 1/20-pixel grid (about 0.004° here); the boundary is the shared edge, without spurs along the coast.
+    # The boundary is the shared edge, without spurs along the coast.
     assert shared.bounds[0] == pytest.approx(10, abs=0.005) and shared.bounds[2] == pytest.approx(10, abs=0.005) and shared.length == pytest.approx(10, abs=0.2)
     coast = [shape(f['geometry']) for f in read(out, 'coast.geojson')['features']]
     # The coast runs round the union of A and B and round the island, never along the shared edge.
@@ -158,3 +158,26 @@ def test_print_profile_and_explicit_overrides(islets, tmp_path):
     assert no_print.returncode == 1 and '--dpi needs --profile print' in no_print.stderr
     too_fine = run(*common, '--profile', 'print', '--dpi', '2400', '--output', tmp_path/'bad')
     assert too_fine.returncode == 1 and '--dpi must be 96..960' in too_fine.stderr
+
+
+def test_different_sides_land_coast_and_clip_use_exact_output_edges(tmp_path):
+    import shapely
+    from shapely.geometry import Polygon
+
+    # The oblique common edge enters the view through opposite ring traversal.
+    seam = [(9, -20), (9.98, 2), (10.1, 5), (10.2, 8), (11, 30)]
+    left = Polygon([(0, -20), *seam, (0, 30)])
+    right = Polygon([seam[0], (20, -20), (20, 30), *reversed(seam[1:])])
+    path, out = tmp_path / 'units.geojson', tmp_path / 'display'
+    gpd.GeoDataFrame({'id': ['a', 'b']}, geometry=[left, right], crs=4326).to_file(path)
+    view = {**VIEW, 'center': [10, 5], 'height': 140}
+    result = run('--source', path, '--id-field', 'id', '--view', json.dumps(view), '--margin', 0, '--output', out)
+    assert result.returncode == 0, result.stderr
+    faces = [shape(f['geometry']) for f in read(out, 'areas.geojson')['features']]
+    assert shapely.coverage_is_valid(faces)
+    shared, = [shape(f['geometry']) for f in read(out, 'boundaries.geojson')['features']]
+    assert shared.equals(faces[0].boundary.intersection(faces[1].boundary))
+    coast = shapely.union_all([shape(f['geometry']) for f in read(out, 'coast.geojson')['features']])
+    assert coast.length > 0
+    assert shapely.union_all(faces).boundary.covers(coast)
+    assert coast.intersection(shared).length == 0
