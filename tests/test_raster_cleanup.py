@@ -296,3 +296,59 @@ def test_every_operation_lists_its_params_in_help():
     focal = subprocess.run([sys.executable, '-B', str(script), 'focal', '--help'], capture_output=True, encoding='utf-8',
                            env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, timeout=120)
     assert 'statistic:mean' in focal.stdout
+
+
+@pytest.mark.parametrize('stat', ['min', 'max', 'mean', 'std'])
+@pytest.mark.parametrize('radius', [1.1, 1.5])
+def test_focal_preserves_reduction_order(stat, radius):
+    a = np.array([[0., -0., 4., np.nan, -0.],
+                  [-0., -0., 0., -0., 1e12],
+                  [0., -0., np.nan, 1e12+1, 1e12+2],
+                  [-0., 0., 4., 1e12+1, np.nan]])
+    grid = SimpleNamespace(width=a.shape[1], height=a.shape[0], transform=from_origin(0, 4, 1, 1), crs='EPSG:3857')
+    p = dict(kind='continuous', statistic=stat, radius_m=radius, min_coverage=.3, derive_missing=True)
+    fp = c.footprint(grid, p)
+    padded = np.pad(a, 1, constant_values=np.nan)
+    padding = np.pad(np.ones(a.shape, dtype=bool), 1)
+    expected = np.full(a.shape, np.nan)
+    for row, col in np.ndindex(a.shape):
+        data = padded[row:row+3, col:col+3][fp]
+        available = padding[row:row+3, col:col+3][fp].sum()
+        if np.isfinite(data).sum() >= .3*available:
+            expected[row, col] = c.reduce_values(data, stat)
+    for block in (1, 17):
+        out = c.focal(a, grid, dict(p, block_size=block))
+        np.testing.assert_array_equal(out.view(np.uint64), expected.view(np.uint64))
+
+
+def test_nearest_donor_ties_and_distance_boundary():
+    a = np.array([[1., 2., 3.], [4., np.nan, 5.], [6., 7., 8.]])
+    grid = SimpleNamespace(transform=from_origin(0, 3, 1, 1), crs='EPSG:3857')
+    p = dict(kind='categorical', method='nearest', max_hole_pixels=1, max_distance_m=1)
+    protected, allowed = np.zeros(a.shape, bool), np.ones(a.shape, bool)
+    assert c.fill(a, grid, p, protected, allowed)[1, 1] == 2
+    assert np.isnan(c.fill(a, grid, dict(p, max_distance_m=np.nextafter(1., 0.)),
+                           protected, allowed)[1, 1])
+
+    # Decimal spacings use distances between the original projected coordinates.
+    a = np.full((7, 7), 0.)
+    grid.transform = from_origin(0, .7, .1, .1)
+    a[1, 4] = np.nan
+    a[0, 4], a[1, 3] = 2, 4
+    protected, allowed = np.ones(a.shape, bool), np.ones(a.shape, bool)
+    protected[0, 4] = protected[1, 3] = protected[1, 4] = False
+    assert c.fill(a, grid, p, protected, allowed)[1, 4] == 4
+
+
+def test_nearest_budget_counts_only_examined_candidates(tmp_path):
+    a = np.arange(64*64, dtype=float).reshape(64, 64)
+    a[1:-1:2, 1:-1:2] = np.nan
+    path = tif(tmp_path/'many-donors.tif', a)
+    p = dict(kind='categorical', method='nearest', max_hole_pixels=1, max_distance_m=100)
+    root, record = direct(tmp_path, 'fill_holes', [path], p)
+    assert record['budget_policy'] == 'nearest_candidates_examined'
+    assert 0 < record['work_pairs'] < 2_000_000 < np.isfinite(a).sum()*np.isnan(a).sum()
+    out = decoded(root)
+    np.testing.assert_array_equal(out[1:-1:2, 1:-1:2], a[:-2:2, 1:-1:2])
+    with pytest.raises(ValueError, match='max_donor_pairs'):
+        direct(tmp_path, 'fill_holes', [path], dict(p, max_donor_pairs=record['work_pairs']-1))

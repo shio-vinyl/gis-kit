@@ -315,3 +315,40 @@ def test_allocation_zero_source_and_no_support(tmp_path):
     record = rcli(tmp_path, 'allocation', 'allocate', [source], allocation_params(zones))
     assert [r['unallocated'] for r in record['zones']] == [0, 10]
     assert np.isnan(read(tmp_path, 'allocation')).all()
+
+
+def test_redistribute_legacy_candidate_budget_and_sliver(tmp_path):
+    from rasterio.windows import from_bounds
+
+    transform = from_origin(0, 1, .1, .1)
+    data = np.ones((10, 10))
+    path = tif(tmp_path/'decimal.tif', data, transform)
+    # The logical budget includes zero-area candidates caused by window rounding.
+    count = 0
+    for row, col in np.ndindex(data.shape):
+        x, y = transform @ (col, row)
+        right, bottom = transform @ (col+1, row+1)
+        win = from_bounds(x, bottom, right, y, transform=transform)
+        r0, c0 = max(0, int(np.floor(win.row_off))), max(0, int(np.floor(win.col_off)))
+        r1 = min(10, int(np.ceil(win.row_off+win.height)))
+        c1 = min(10, int(np.ceil(win.col_off+win.width)))
+        count += (r1-r0)*(c1-c0)
+    p = dict(reference=str(path), quantity='total', assumption='uniform_within_source_pixel')
+    with pytest.raises(ValueError, match='max_intersections'):
+        direct(tmp_path, 'redistribute', [path], dict(p, max_intersections=count-1))
+    root, _ = direct(tmp_path, 'redistribute', [path], dict(p, max_intersections=count))
+    np.testing.assert_allclose(read(root.parent, root.name), data, rtol=0, atol=1e-12)
+
+    path = tif(tmp_path/'thin-source.tif', np.ones((4, 4)), from_origin(0, .1, 3, .25))
+    reference = tif(tmp_path/'thin-target.tif', np.zeros((4, 4)), from_origin(1.5, .6, .25, .25))
+    root, _ = direct(tmp_path, 'redistribute', [path], dict(p, reference=str(reference), quantity='density'))
+    assert np.isnan(read(root.parent, root.name)[:2]).all()
+
+
+def test_redistribute_strong_aggregation(tmp_path):
+    path = tif(tmp_path/'fine.tif', np.full((512, 512), .1), from_origin(0, 512, 1, 1))
+    reference = tif(tmp_path/'coarse.tif', [[0]], from_origin(0, 512, 512, 512))
+    root, record = direct(tmp_path, 'redistribute', [path],
+                          dict(reference=str(reference), quantity='total', assumption='uniform_within_source_pixel'))
+    assert abs(read(root.parent, root.name)[0, 0]-26214.4) < record['tolerance']
+    assert abs(record['conservation_error']) < record['tolerance']

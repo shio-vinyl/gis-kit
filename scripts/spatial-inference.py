@@ -12,7 +12,6 @@ import numpy as np
 import geopandas as gpd
 from scipy.spatial import cKDTree
 from scipy.stats import false_discovery_control
-from sklearn.neighbors import KernelDensity
 import rasterio as rio
 from rasterio.transform import from_origin
 from _daily import stable,number
@@ -23,6 +22,7 @@ from _safe_io import iter_vector_chunks, write_vector_atomic
 from _core import clean
 from _delivery import fingerprint
 from _grid import band_matches
+from _kde import gaussian_grid
 from _budget import check_vector
 
 
@@ -72,20 +72,33 @@ def infer(frame,xy,p,stage,backend):
     return dict(global_I=stats['global_I'],global_p=stats['global_p'],backend={k:stats[k] for k in ('esda','libpysal','numpy')},islands=islands,p_method='min(1,2*PySAL folded-tail p_sim); conditional local permutations; global random labels',adjustment='Benjamini-Yekutieli separately for local Moran and Gi* families; islands and undefined Gi* variance excluded',weights='Moran row standardized; Gi* binary including unit diagonal',execution='Existing PySAL with NUMBA_DISABLE_JIT=1; in-process NumPy boolean alias and esda 2.3.1 empty-neighborhood zero-lag guard; no installed edits or JIT bitwise equivalence claim',global_island_rule='All objects included, islands zero spatial lag',quadrants='PySAL: 1 HH, 2 LH, 3 LL, 4 HL; quadrant alone is not significance')
 
 
-def kde(frame,xy,factor,p,stage):
+def kde(frame,xy,factor,p,stage,source=None):
     bandwidth=number(p['bandwidth_m']);resolution=number(p['resolution_m']);bounds=list(map(number,p['bounds']))
     if bandwidth<=0 or resolution<=0 or len(bounds)!=4 or bounds[0]>=bounds[2] or bounds[1]>=bounds[3]:raise ValueError('Invalid KDE scale/bounds')
-    xmin,ymin,xmax,ymax=np.array(bounds)*factor;w=int(np.ceil((xmax-xmin)/resolution));h=int(np.ceil((ymax-ymin)/resolution))
+    xmin,ymin,xmax,ymax=np.array(bounds)*factor
+    with np.errstate(over='ignore'):
+        dimensions=np.ceil(np.array([ymax-ymin,xmax-xmin])/resolution)
+    if not np.all(dimensions>0):
+        raise ValueError('Invalid KDE scale/bounds')
+    if np.any(dimensions>1000000):
+        raise ValueError('KDE grid exceeds one million cells')
+    h,w=map(int,dimensions)
     if w*h>1000000:raise ValueError('KDE grid exceeds one million cells')
     if not ((xy[:,0]>=xmin)&(xy[:,0]<=xmax)&(xy[:,1]>=ymin)&(xy[:,1]<=ymax)).all():raise ValueError('Study bounds must contain all source points')
-    model=KernelDensity(bandwidth=bandwidth,kernel='gaussian',algorithm='ball_tree').fit(xy)
-    r,c=np.indices((h,w));query=np.column_stack((xmin+(c.ravel()+.5)*resolution,ymax-(r.ravel()+.5)*resolution))
-    values=(np.exp(model.score_samples(query))*len(xy)*1e6).reshape(h,w)
+    values, algorithm, bound, peak = gaussian_grid(xy, xmin, ymax, resolution, bandwidth, (h, w),
+                                                   source if source is not None else stage)
     profile=dict(driver='GTiff',height=h,width=w,count=1,dtype='float64',crs=frame.crs,transform=from_origin(xmin/factor,ymax/factor,resolution/factor,resolution/factor))
     with rio.open(stage/'density.tif','w',**profile) as d:d.write(values,1);d.set_band_unit(1,'records/km2')
     with rio.open(stage/'density.tif') as d:
         if not band_matches(d,1,values,equal_nan=False):raise ValueError('KDE readback mismatch')
-    return dict(unit='records per square kilometre',kernel='Gaussian Euclidean, bandwidth in metres',boundary='No edge correction or renormalization; tails outside study omitted; outer grid may extend by <1 cell',interpretation='Record density; not population density or significance')
+    return dict(unit='records per square kilometre', kernel='Gaussian Euclidean, bandwidth in metres',
+                boundary='No edge correction or renormalization; tails outside study omitted; outer grid may extend by <1 cell',
+                interpretation='Record density; not population density or significance',
+                algorithm=algorithm, approximation_error_bound_records_per_km2=bound*len(xy)*peak if bound else 0.,
+                approximation_error_bound_fraction_of_peak=bound,
+                error_bound_basis='Global absolute approximation bound A; relative bound A/(output-A) at output>A. '
+                                  'Float64 summation and FFT rounding are additional.')
+
 
 
 def execute(source,p,output,backend):
@@ -93,7 +106,7 @@ def execute(source,p,output,backend):
     base={'id','study','analysis_crs','operation'};extra={'value','radius_m','permutations','seed'} if p['operation']=='infer' else {'bandwidth_m','resolution_m','bounds'}
     if p['operation'] not in ('infer','kde') or set(p)-(base|extra):raise ValueError('Unknown inference parameter')
     with bundle(output) as stage:
-        details=infer(frame,xy,p,stage,backend) if p['operation']=='infer' else kde(frame,xy,factor,p,stage)
+        details=infer(frame,xy,p,stage,backend) if p['operation']=='infer' else kde(frame,xy,factor,p,stage,source)
         resources=dict(self_max_rss_bytes=peak_rss_bytes(),completed_child_max_rss_bytes=peak_rss_bytes(children=True))
         if before!=fingerprint(source):raise ValueError('Input changed')
         write_json(stage/'record.json',clean(dict(status='candidate',parameters=p,input_sha256=before,details=details,resources=resources,wall_seconds=time.perf_counter()-started,implementation=implementation_hashes(__file__),artifacts={f.name:digest(f) for f in stage.iterdir()})))

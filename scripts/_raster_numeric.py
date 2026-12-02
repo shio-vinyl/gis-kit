@@ -407,6 +407,83 @@ def allocate(ds, arrays, p, stage, budget):
     return result
 
 
+def _overlap_axis(source, target, axis):
+    """Positive overlap fractions and legacy candidate counts for one axis."""
+    from rasterio.transform import rowcol
+    from scipy.sparse import csr_matrix
+
+    horizontal = axis == 1
+    count = source.width if horizontal else source.height
+    dst_count = target.width if horizontal else target.height
+    step, offset = ((source.transform.a, source.transform.c) if horizontal
+                    else (source.transform.e, source.transform.f))
+    coordinates = np.arange(count+1, dtype=float)*step+offset
+    # Match from_bounds on the installed Rasterio, including its window rounding.
+    if horizontal:
+        _, pixels = rowcol(target.transform, coordinates, np.full(count+1, target.transform.f), op=lambda v: v)
+        dst_edges = np.arange(dst_count+1, dtype=float)*target.transform.a+target.transform.c
+    else:
+        pixels, _ = rowcol(target.transform, np.full(count+1, target.transform.c), coordinates, op=lambda v: v)
+        coordinates = -coordinates
+        dst_edges = np.arange(dst_count+1, dtype=float)*-target.transform.e-target.transform.f
+    pixels = np.asarray(pixels)
+    lo, hi = pixels[:-1], pixels[1:]
+    start = np.clip(np.floor(lo), 0, dst_count).astype(np.intp)
+    stop = np.clip(np.ceil(lo+(hi-lo)), 0, dst_count).astype(np.intp)
+    candidates = stop-start
+
+    # Keep the legacy candidate rectangle on both axes, even when rounding
+    # excluded a thin positive sliver at the edge of that rectangle.
+    first = np.maximum(start, np.searchsorted(dst_edges, coordinates[:-1], side='right')-1)
+    last = np.minimum(stop, np.searchsorted(dst_edges, coordinates[1:], side='left'))
+    lengths = np.maximum(last-first, 0)
+    offsets = np.r_[0, np.cumsum(lengths)]
+    src = np.repeat(np.arange(count), lengths)
+    dst = np.arange(offsets[-1])+np.repeat(first-offsets[:-1], lengths)
+    overlaps = (np.minimum(coordinates[src+1], dst_edges[dst+1])-
+                np.maximum(coordinates[src], dst_edges[dst]))
+    weights = csr_matrix((overlaps/abs(step), dst, offsets), shape=(count, dst_count))
+    weights.eliminate_zeros()
+    return weights.T.tocsr(), candidates, np.asarray(weights.sum(axis=1)).ravel()
+
+
+def _redistribute_values(source, target, data, mass_scale, budget):
+    from _budget import require
+
+    # Include both grids, both CSR operators and the smaller dense intermediate.
+    along_y = target.height*source.width
+    along_x = source.height*target.width
+    axis_sizes = source.width+source.height+target.width+target.height
+    valid = np.isfinite(data)
+    target_cells = target.width*target.height
+    dimensions = dict(input=source.name, basis='decoded_pixels')
+    if not valid.any():
+        require(72*data.size+64*target_cells, **dimensions)
+        out = np.zeros((target.height, target.width))
+        return out, out.copy(), 0., 0.
+    require(72*data.size+64*target_cells+16*min(along_x, along_y)+192*axis_sizes, **dimensions)
+
+    x, xc, x_coverage = _overlap_axis(source, target, 1)
+    y, yc, y_coverage = _overlap_axis(source, target, 0)
+    budget[0] -= int(yc @ (valid @ xc))
+    if budget[0] < 0:
+        raise ValueError('Exceeded max_intersections guard')
+
+    def remap(values):
+        return (x @ (y @ values).T).T if along_y <= along_x else y @ (x @ values.T).T
+
+    mass = np.where(valid, data, 0.)*mass_scale
+    if np.any(mass < 0):
+        raise ValueError('Conserved quantities must be nonnegative')
+    if not np.isfinite(mass).all():
+        raise ValueError('Conservative redistribution failed')
+    original = math.fsum(mass.ravel())
+    # Independently account for the part of each source cell outside the target.
+    outside = np.maximum(0., 1.-y_coverage[:, None]*x_coverage[None, :])
+    unallocated = math.fsum((mass*outside).ravel())
+    return remap(mass), remap(valid.astype(float)), original, unallocated
+
+
 def redistribute(source, target, data, p, stage, budget):
     kind = choice(p['quantity'], ('total', 'density'))
     if source.crs != target.crs:
@@ -416,38 +493,11 @@ def redistribute(source, target, data, p, stage, budget):
         raise ValueError('Explicit within-pixel uniform assumption and float64 required')
     src_area = abs(source.transform.determinant)*factor
     dst_area = abs(target.transform.determinant)*factor
-    out = np.zeros((target.height, target.width))
-    touched = np.zeros(out.shape, dtype=bool)
-    covered_area = np.zeros(out.shape)
-    source_total, lost = [], []
-    # Visit only intersecting destination cells, including non-divisible edges.
-    for r, c in np.argwhere(np.isfinite(data)):
-        amount = float(data[r, c])*(src_area if kind == 'density' else 1)
-        if amount < 0:
-            raise ValueError('Conserved quantities must be nonnegative')
-        source_total.append(amount)
-        x, y = source.transform*(int(c), int(r))
-        x1, y1 = source.transform*(int(c)+1, int(r)+1)
-        window = from_bounds(x, y1, x1, y, transform=target.transform)
-        c0, r0 = max(0, math.floor(window.col_off)), max(0, math.floor(window.row_off))
-        c1, r1 = min(target.width, math.ceil(window.col_off+window.width)), min(target.height, math.ceil(window.row_off+window.height))
-        budget[0] -= max(0, c1-c0)*max(0, r1-r0)
-        if budget[0] < 0:
-            raise ValueError('Exceeded max_intersections guard')
-        fractions = []
-        for rr in range(r0, r1):
-            for cc in range(c0, c1):
-                xx, yy = target.transform*(cc, rr)
-                xx1, yy1 = target.transform*(cc+1, rr+1)
-                fraction = max(0., min(x1, xx1)-max(x, xx))*max(0., min(y, yy)-max(y1, yy1))/abs(source.transform.determinant)
-                if fraction > 0:
-                    out[rr, cc] += amount*fraction
-                    touched[rr, cc] = True
-                    covered_area[rr, cc] += fraction*src_area
-                    fractions.append(fraction)
-        lost.append(amount*max(0., 1-math.fsum(fractions)))
+    out, support_fraction, original, unallocated = _redistribute_values(
+        source, target, data, src_area if kind == 'density' else 1., budget)
+    touched = support_fraction > 0
+    covered_area = support_fraction*src_area
     assigned = math.fsum(out.ravel())
-    original, unallocated = math.fsum(source_total), math.fsum(lost)
     tolerance = max(1e-9, original*1e-12)
     if not math.isfinite(original+assigned+unallocated) or abs(assigned+unallocated-original) > tolerance:
         raise ValueError('Conservative redistribution failed')
@@ -703,7 +753,6 @@ def process(operation, datasets, p, stage, stack):
             raise ValueError('Invalid target grid')
         guard_pixels(target.width*target.height, positive_integer(p.get('max_pixels', 50000000)), f'Target grid ({target.width} x {target.height})', way_out='Choose a coarser reference grid')
         guard_pixels(target.width*target.height, positive_integer(p.get('max_elements', 10000000)), f'Target grid ({target.width} x {target.height})', param='max_elements', way_out='Choose a coarser reference grid')
-        check_raster(target, arrays=4)  # output, touched mask, covered area and the encoded copy
         return dict(details, **redistribute(ds, target, arrays[0], p, stage, budget))
     else:
         raise ValueError('Unknown numerical operation')

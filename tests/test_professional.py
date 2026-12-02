@@ -172,3 +172,23 @@ def test_grass_d8_trace():
     a[0,1]=4;assert H.trace_d8(a,(0,0))[1]=='cycle'
     a[0,0]=9
     with pytest.raises(ValueError):H.trace_d8(a,(0,0))
+
+
+@pytest.mark.parametrize(('shape', 'bandwidth', 'method'), [
+    ((40, 50), 1., 'local_gaussian_sum'),
+    ((40, 50), 4., 'interpolated_gaussian_convolution'),
+    ((40, 50), 100., 'interpolated_gaussian_convolution'),
+    ((1, 2500), 20., 'interpolated_gaussian_convolution'),
+])
+def test_kde_grid_acceleration_error_bound(tmp_path, shape, bandwidth, method):
+    h, w = shape
+    points = np.random.default_rng(20261202).uniform((0, 0), (w, h), (100, 2))
+    points[:4] = [[0, 0], [w, h], [.5, .5], [.5, .5]]
+    values, used, bound, peak = I.gaussian_grid(points, 0., h, 1., bandwidth, shape, tmp_path)
+    assert used == method
+    x, y = np.meshgrid(np.arange(w)+.5, h-np.arange(h)-.5)
+    squared = (x[..., None]-points[:, 0])**2+(y[..., None]-points[:, 1])**2
+    expected = np.exp(-squared/(2*bandwidth**2)).sum(axis=2)*peak
+    error = bound*len(points)*peak
+    np.testing.assert_allclose(values, expected, rtol=0., atol=error+5e-14*peak*len(points))
+    assert np.all(values >= 0)
