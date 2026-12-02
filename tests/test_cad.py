@@ -509,6 +509,25 @@ def test_polygonize_small_gap_snaps_large_gap_is_reported(tmp_path):
     assert len(faces) == 2 and faces.set_index('source_handles').loc['L', 'closed_gap'] and closed['layers']['added_lines'] == 1
 
 
+def test_polygonize_oblique_gap_is_reported_and_explicitly_noded(tmp_path):
+    x, y = 500_000, 2_500_000
+    source = linework(tmp_path/'raw.gpkg', [
+        ('地块', 'A', [(x, y), (x+10, y+3)]),
+        ('地块', 'B', [(x+5, y+1.6), (x+5, y+5), (x, y+5), (x, y)]),
+    ])
+    report = polygonize(source, tmp_path/'report', snap=.02, max_gap=.2)
+    assert report['layers']['faces'] == 0 and report['layers']['added_lines'] == 0
+    gaps = faces_of(tmp_path/'report', 'qa_gaps')
+    assert gaps['kind'].tolist() == ['to-line'] and not gaps['closed'].iloc[0]
+    assert gaps['length_m'].iloc[0] == pytest.approx(.0958)
+    assert gaps.geometry.iloc[0].length == pytest.approx(.095783, abs=1e-6)
+
+    closed = polygonize(source, tmp_path/'closed', '--close-gaps', snap=.02, max_gap=.2)
+    assert closed['layers']['faces'] == 1 and closed['layers']['added_lines'] == 1
+    face = faces_of(tmp_path/'closed').iloc[0]
+    assert face['closed_gap'] and face['source_handles'] == 'A,B'
+
+
 def test_polygonize_t_junction_dangle_sliver_and_stray(tmp_path):
     source = linework(tmp_path/'raw.gpkg', [
         ('地块', 'R', rect(0, 0, 40, 20)),

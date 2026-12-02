@@ -1192,7 +1192,8 @@ def polygonize(args):
     labels = [h if isinstance(h, str) and h else (s if isinstance(s, str) and s else None)
               for h, s in zip(rows.get('handle', [None]*len(rows)), rows.get('source_handle', [None]*len(rows)))]
 
-    snapped, moves = F.snap([shapely.get_coordinates(g) for g in rows.geometry], args.snap)
+    snap_refusals = []
+    snapped, moves = F.snap([shapely.get_coordinates(g) for g in rows.geometry], args.snap, snap_refusals)
     lines = F.as_lines(snapped)
     kept = shapely.length(lines) > 0
     collapsed = int((~kept).sum())
@@ -1203,7 +1204,7 @@ def polygonize(args):
     edge_layers = F.sources(edges, lines, list(layers))
     added = np.array([g[0] for g in found], dtype=object) if args.close_gaps and found else np.array([], dtype=object)
     if len(added):
-        edges, polys, cuts, dangles, invalid_rings = F.faces(np.concatenate([lines, added]))
+        edges, polys, cuts, dangles, invalid_rings = F.faces(F.close_gaps(edges, found))
         edge_labels = F.sources(edges, lines, labels)
         edge_layers = F.sources(edges, lines, list(layers))
 
@@ -1303,7 +1304,7 @@ def polygonize(args):
                     'parameters': {'cad_layers': wanted, 'boundary': args.boundary, 'snap_m': args.snap, 'max_gap_m': args.max_gap,
                                    'min_area_m2': args.min_area, 'close_gaps': args.close_gaps},
                     'lines': {'used': int(len(rows)), 'collapsed_by_snap': collapsed, 'edges_after_noding': int(len(edges))},
-                    'snap': {'endpoints_merged': sum(1 for m in moves if m[0] == 'endpoint'),
+                    'snap': {'refusals': snap_refusals, 'endpoints_merged': sum(1 for m in moves if m[0] == 'endpoint'),
                              'endpoints_moved_to_line': sum(1 for m in moves if m[0] == 'to-line'),
                              'largest_move_m': round(max(moved), 6) if moved else 0.0},
                     'layers': counts, 'faces': {'pass': counts['faces']-hold, 'hold': hold, 'outside_boundary': outside},
@@ -1317,7 +1318,7 @@ def polygonize(args):
                                                       'check.png': digest(stage / 'check.png')},
                                             'finished_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                                             'assumptions': ['Coordinates are in metres (cad.py extract output or a projected CRS in metres)',
-                                                            'Endpoints within --snap are merged and free ends within --snap are moved onto the nearest line',
+                                                            'Displacement is bounded by --snap; topology refusals retain the original endpoint',
                                                             'Gaps up to --max-gap are reported; they are closed only with --close-gaps, and marked',
                                                             'Faces are candidates: no face is dropped for size, small and invalid ones are held',
                                                             'Excluded lines (--exclude, --exclude-area) are left out before snapping and listed in excluded']})
