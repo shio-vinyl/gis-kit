@@ -10,6 +10,8 @@
 - `operands: [{"input":0,"band":2},{"input":1,"band":1}]` 明确操作数次序；输入索引从 0 起，波段从 1 起。缺省为每个输入的 `band`（默认 1），不会隐式选取全部波段。无效值及掩膜转为缺失；有效零保持有效。未经校准的 scale/offset 非默认波段拒绝分析。
 - `combine`、`bands`、`update` 及局部 `transform`（rules/clip/invalidate/log/exp/sqrt/abs/power）默认逐窗口读取、计算、编码、写出和回读。`block_size` 默认 256；`max_elements` 默认 10000000，在这些路径限制 **操作数数量 × 单窗口像元数**，临时数组仍为其数倍。`gdal_cache_mb` 默认 64，限制 GDAL 块缓存；GTiff 使用 256×256 存储块，COG 转换使用单线程。计算窗口与存储块无需相同。`record.execution` 记录实际路径、窗口与缓存限制。
 - `transform` 的 auto_class/minmax/zscore、`rasterize`、`allocate/redistribute` 继续使用有界全量数组，`max_elements` 在这些路径限制全图操作数或贡献波段元素数；全局分位数、归一化和精确守恒没有被改成分块近似。几何精确求交另有 `max_intersections`，默认 2000000，超限失败。整理模块的连通标记等也不属于局部窗口链。
+- `zonal`、`allocate`、`rasterize`、`class_area` 和 `zonal_fill` 共享 `fractional` 覆盖核。扫描线确定完整内外像元，交集裁剪只处理多边形边进入像元开内部的位置。保留世界坐标的实际像元边界。`zonal` 使用块内实际像元面积，其余四项使用变换行列式给出的名义面积。`max_intersections` 继续按原候选包围盒计数。
+- 边界判定在浮点结果无法确定格网线归属时，直接用已存储的二进制坐标进行有理数比较。边界穿过像元开内部且 GEOS 返回零面积时，有理数面积回退保留真实的正覆盖。纯点或线接触仍为零。`zonal` 跳过不与面包围盒相交的块，每个工作块最多 256×256 像元。
 - 两类路径均保留 `max_pixels` 默认 50000000 的单输入总像元保护；窗口化不自动取消任务规模上限。窗口路径不保留全图 NumPy 数组或逐窗口哈希列表；解码哈希亦分段计算。但 GDAL 源压缩块、驱动元数据、矢量掩膜几何和分类规则是额外成本，`gdal_cache_mb` 不等于进程 RSS 上限。处理巨大 strip、复杂矢量或大量波段前需核查输入结构并实测；不承诺所有算子、输入编码或 Composer 显示路径均低内存。
 - 新操作输出默认 Float64 / NaN，可选 `dtype: uint8/int16/uint16/int32/uint32/float32/float64`、`format: GTiff/COG`。整数需 `nodata_value`，默认拒绝小数；显式 `rounding: nearest_even/floor/ceil` 后检查范围及有效值与 NoData 冲突。Float32 记录最大编码误差，浮点只用 NaN NoData。`allocate/redistribute` 固定 Float64；整数守恒使用专门余量分配，不使用普通类型截断。每个产物所有像元均解码并验证掩膜、网格、类型后才发布；窗口路径通过增量摘要检查写入值与回读值，不重新生成全图数组。新操作的 decoded SHA 按波段行优先，与回读块大小无关；旧栅格哈希仍带块大小。
 

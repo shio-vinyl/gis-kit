@@ -11,13 +11,14 @@ import rasterio as rio
 from pyproj import CRS
 from rasterio.features import geometry_mask, rasterize
 from rasterio.windows import Window, from_bounds
-from shapely.geometry import box, mapping
+from shapely.geometry import mapping
 from shapely.ops import unary_union
 
 from _budget import check_raster, check_vector
 from _core import reproject
 from _delivery import fingerprint
 from _grid import band_data, guard_pixels, inspect, positive_integer, windows
+from _raster_coverage import FractionalCoverage
 
 OPERATIONS = ('transform', 'combine', 'update', 'rasterize', 'bands', 'allocate', 'redistribute')
 
@@ -74,11 +75,8 @@ def coverage(geometry, ds, mode, budget):
     if budget[0] < 0:
         raise ValueError('Exceeded max_intersections guard')
     pixel_area = abs(ds.transform.determinant)
-    for r in range(r0, r1):
-        for c in range(c0, c1):
-            x, y = ds.transform*(c, r)
-            x1, y1 = ds.transform*(c+1, r+1)
-            out[r, c] = min(1., max(0., geometry.intersection(box(x, y1, x1, y)).area/pixel_area))
+    for row, col, weights in FractionalCoverage(geometry).grid_tiles(ds.transform, ds.width, ds.height, pixel_area):
+        out[row:row+weights.shape[0], col:col+weights.shape[1]] = weights
     return out
 
 
