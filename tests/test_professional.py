@@ -122,7 +122,7 @@ def test_tps_frozen_checks_mask_and_source(tmp_path):
                                capture_output=True,encoding='utf-8',check=True)
             pixel=np.array([[float(value) for value in line.split()[:2]] for line in run.stdout.splitlines()])-.5
         else:
-            with G.transformer(base) as tr:pixel=G.inverse(tr,np.column_stack((xx,yy)))
+            with G.transformer(base) as tr:pixel=G.approximate_inverse(tr,np.column_stack((xx,yy)))
         keep=(np.abs(pixel+.5-np.round(pixel+.5)).min(axis=1)>1e-6);assert keep.sum()>20
         pixel=pixel[keep];rr=rr[keep];cc=cc[keep]
         expected=np.array(Image.open(image));rc=np.floor(pixel+.5).astype(int)

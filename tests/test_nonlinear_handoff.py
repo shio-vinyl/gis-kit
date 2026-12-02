@@ -26,8 +26,51 @@ def test_tps_independent_gates(tmp_path,gate):
         data['points'][3]['world'][0]-=80
     gcps.write_text(json.dumps(data), encoding='utf-8');r=G.execute(image,gcps,p,tmp_path/'held')
     assert r['status']=='hold' and not (tmp_path/'held/warped.tif').exists()
-    expected=dict(world='Frozen world',inverse='Frozen inverse',roundtrip='Inverse roundtrip',coverage='Fit hull',fold='Sampled fold')[gate]
+    expected=dict(world='Frozen world',inverse='Frozen inverse',roundtrip='Inverse roundtrip',coverage='Fit hull',fold='Certified fold')[gate]
     assert any(expected in reason for reason in r['reasons'])
+    if gate == 'roundtrip':
+        assert r['diagnostics']['analytic']['roundtrip_max_px'] < p['max_roundtrip_px']
+        assert r['diagnostics']['roundtrip_max_px'] > p['max_roundtrip_px']
+        assert 'Inverse roundtrip threshold exceeded (native GDAL reverse spline)' in r['reasons']
+
+
+@pytest.mark.parametrize('divergence,reason', [
+    ('world', 'Frozen world check threshold exceeded (native GDAL)'),
+    ('fold', 'Sampled fold or singularity detected (native GDAL)'),
+    ('condition', 'Sampled local anisotropy threshold exceeded (native GDAL)'),
+])
+def test_native_gdal_divergence_holds_a_certified_interpolant(tmp_path, monkeypatch, divergence, reason):
+    image, gcps, policy = gcp_fixture(tmp_path)
+    native_forward = G.forward
+
+    def divergent_forward(transformer, xy):
+        xy = np.asarray(xy)
+        predicted = native_forward(transformer, xy)
+        if divergence == 'world':
+            predicted[:, 0] += 100
+        else:
+            # (14.5, 14) is a centered-difference sample, away from all GCPs.
+            affected = (xy[:, 0] == 14.5) & (xy[:, 1] == 14)
+            predicted[affected, 0] -= 4 if divergence == 'fold' else 1.9
+        return predicted
+
+    monkeypatch.setattr(G, 'forward', divergent_forward)
+    output = tmp_path / 'held'
+    report = G.execute(image, gcps, policy, output)
+    assert report['certificate']['status'] == 'certified'
+    assert report['check']['analytic']['rmse'] < 2
+    assert report['status'] == 'hold' and reason in report['reasons']
+    assert not (output / 'warped.tif').exists()
+    if divergence == 'world':
+        assert report['diagnostics']['native_analytic_grid_difference_world']['max'] == pytest.approx(100, abs=1)
+        assert all(point['native_analytic_difference_world'] == pytest.approx(100, abs=1) for point in report['points'])
+    elif divergence == 'fold':
+        assert report['diagnostics']['fold_count'] == 1
+        assert report['diagnostics']['analytic']['fold_count'] == 0
+    else:
+        assert report['diagnostics']['fold_count'] == 0
+        assert report['diagnostics']['max_condition'] > policy['max_condition']
+        assert report['diagnostics']['analytic']['max_condition'] < policy['max_condition']
 
 @pytest.mark.parametrize('resampling',['nearest','bilinear'])
 def test_tps_holes_transparent_alpha(tmp_path,resampling):
@@ -46,7 +89,7 @@ def test_tps_holes_transparent_alpha(tmp_path,resampling):
         np.testing.assert_array_equal(d.dataset_mask(),d.read(4))
         if resampling=='bilinear':
             rr,cc=np.indices((d.height,d.width));xx,yy=rio.transform.xy(d.transform,rr.ravel(),cc.ravel())
-            with G.transformer(base) as tr:pix=G.inverse(tr,np.column_stack((xx,yy)))
+            with G.transformer(base) as tr:pix=G.approximate_inverse(tr,np.column_stack((xx,yy)))
             # Interior unmasked 2x2 support only. Predeclared uint8 quantization
             # tolerance is one DN; geometry/pixel location is never loosened.
             keep=(pix[:,0]>10)&(pix[:,0]<40)&(pix[:,1]>5)&(pix[:,1]<40)&((pix[:,0]>32)|(pix[:,1]<15))
@@ -94,3 +137,21 @@ def test_sampled_cubic_handoff_readback_and_relocation(tmp_path):
     with pytest.raises(ValueError,match='source or GPKG hash'):
         G.execute(image,gcps,p,tmp_path/'bad',pixel_vectors=path,pixel_manifest=manifest,vector_step_px=.5)
     assert not (tmp_path/'bad').exists()
+
+
+def test_adaptive_handoff_file_has_target_unit_bound(tmp_path):
+    image, gcps, policy = gcp_fixture(tmp_path)
+    pixels, manifest, _ = export_curve(tmp_path, image)
+    output = tmp_path / 'adaptive'
+    result = G.execute(image, gcps, policy, output, pixel_vectors=pixels,
+                       pixel_manifest=manifest, vector_tolerance_world=.001)
+    assert result['status'] == 'pass'
+    assert result['certificate']['status'] == 'certified'
+    certificate_file = output / result['certificate']['file']
+    assert G.digest(certificate_file) == result['certificate']['sha256']
+    handoff = result['vector_handoff']
+    assert handoff['world_chord_units'] == 'metre'
+    assert 0 < handoff['world_chord_error_upper'] <= handoff['world_chord_tolerance'] == .001
+    frame = gpd.read_file(output / handoff['file'])
+    assert frame.crs.to_epsg() == 32645 and list(frame.id) == ['cubic', 'hole']
+    assert len(frame.geometry.iloc[1].interiors) == 1
