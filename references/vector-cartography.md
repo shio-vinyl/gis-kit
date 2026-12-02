@@ -61,6 +61,19 @@ python3 gis-kit/scripts/daily.py match source.gpkg --right reference.gpkg --para
 
 节点列依存储方向对应两端。相同节点 ID 的坐标必须一致才能连接。空节点保留为未知，XY 交叉不会自动建节点。可选的 `source_direction` 和 `target_direction` 指定值为 `both/forward/reverse` 的通行方向列，省略表示双向。可选的 `source_forbidden_turns` 和 `target_forbidden_turns` 使用有序边 ID 对。输出记录中的 `details.topology` 保留支持的有序路径、真实节点、虚拟切点、支持长度以及已检测到的冲突和未知关系；达到状态上限时标记未完成。候选组允许人工查看多种解释，原始几何候选表照常保留。
 
+#### 柏林道路实测
+
+`tests/run_frechet_osm_acceptance.py` 使用 GraphHopper 固定版本内的 Großer Stern OSM 提取，按原始节点 ID 核对路径和单行标签。把同一快照的几何重组后比较，检查分段、反向存储和路网候选；该验证不代表两套独立地图或现实路网的召回率。数据 © OpenStreetMap contributors，按 ODbL 使用。[数据来源](https://github.com/graphhopper/graphhopper/blob/4a2353f20f2df3e67113a95650800767c9acf3d3/core/files/berlin-siegessaeule.osm.gz) · [署名与许可](https://www.openstreetmap.org/copyright)
+
+```bash
+curl -fL -o /tmp/berlin-siegessaeule.osm.gz \
+  https://raw.githubusercontent.com/graphhopper/graphhopper/4a2353f20f2df3e67113a95650800767c9acf3d3/core/files/berlin-siegessaeule.osm.gz
+python tests/run_frechet_osm_acceptance.py /tmp/berlin-siegessaeule.osm.gz
+```
+
+- Großer Stern 的单行序列 `30806884 → 30806885 → 30194724` 依次经过节点 `3366747771`、`3087286154`。合并来源与三个参考段比较时，将中段反向存储并同步声明单行方向。算法恢复全部三段和 162.134325 m 的 1:3 组。五条邻近对照路段没有进入候选。重建总长绝对误差为 `5.68e-14` m，Hausdorff 误差为 0。
+- Straße des 17. Juni 的东行线 `206170874` 在 OSM 节点 `414959615` 拆为两段。17 m 容差下，西行平行线 `340498991` 也以反向几何候选保留，Fréchet 距离上界为 12.949169 m。三条几何候选均保留多解标记，唯一有拓扑支持的组是同向东行的 489.901017 m 1:2 链。
+
 ## 尺度综合与来源保留
 
 `generalize` 的通用参数为 `id/method/analysis_crs/protected_ids`：

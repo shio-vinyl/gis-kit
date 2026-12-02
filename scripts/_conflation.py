@@ -178,8 +178,11 @@ def candidates(left, right, p, *, details=None):
 
 
 def _frechet_unresolved(pair, minimum):
+    lower, upper = pair['support_lower_m'], pair['support_upper_m']
+    # Subtraction of recovered arc lengths can differ from the length ceiling by a few ulps.
+    equal_support = lower > minimum and upper - lower <= 8 * math.ulp(upper)
     return (pair['endpoint_search'] != 'complete' or pair['distance_evidence'] != 'complete'
-            or pair['support_upper_m'] > max(pair['support_lower_m'], minimum))
+            or (upper > minimum and not equal_support))
 
 
 def match(left, right, p):
