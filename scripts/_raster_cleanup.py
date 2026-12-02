@@ -68,6 +68,108 @@ def footprint(ds, p):
     return np.ones((size, size), bool)
 
 
+def _footprint_runs(fp):
+    """Group each horizontal interval by the vertical shifts that use it."""
+    runs = {}
+    for row, line in enumerate(fp):
+        changes = np.diff(np.pad(line.astype(np.int8), (1, 1)))
+        for left, right in zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1)):
+            runs.setdefault((left, right), []).append(row-fp.shape[0]//2)
+    return runs
+
+
+def _focal_counts(mask, fp, runs):
+    ry, rx = np.array(fp.shape)//2
+    if runs is None:
+        padded = np.pad(mask, ((ry+1, ry), (rx+1, rx)))
+        prefix = padded.cumsum(0, dtype=np.int64).cumsum(1)
+        h, w = fp.shape
+        return prefix[h:, w:]-prefix[:-h, w:]-prefix[h:, :-w]+prefix[:-h, :-w]
+    h, w = mask.shape
+    prefix = np.pad(mask, ((0, 0), (1, 0))).cumsum(1, dtype=np.int64)
+    counts = np.zeros(mask.shape, dtype=np.int64)
+    columns = np.arange(w)
+    for (left, right), shifts in runs.items():
+        horizontal = prefix[:, np.clip(columns+right-rx, 0, w)]-prefix[:, np.clip(columns+left-rx, 0, w)]
+        for dy in shifts:
+            start, stop = max(0, -dy), min(h, h-dy)
+            if stop > start:
+                counts[start:stop] += horizontal[start+dy:stop+dy]
+    return counts
+
+
+def _focal_extrema(sub, finite, fp, runs, method):
+    sentinel = np.inf if method == 'min' else -np.inf
+    reduce_line = ndi.minimum_filter1d if method == 'min' else ndi.maximum_filter1d
+    combine = np.minimum if method == 'min' else np.maximum
+    values = np.where(finite, sub, sentinel)
+    if runs is None:
+        horizontal = reduce_line(values, fp.shape[1], axis=1, mode='constant', cval=sentinel)
+        return reduce_line(horizontal, fp.shape[0], axis=0, mode='constant', cval=sentinel)
+    h, w = values.shape
+    rx = fp.shape[1]//2
+    padded = np.pad(values, ((0, 0), (rx, rx)), constant_values=sentinel)
+    out = np.full(values.shape, sentinel)
+    for (left, right), shifts in runs.items():
+        length = right-left
+        filtered = reduce_line(padded, length, axis=1, mode='constant', cval=sentinel)
+        center = left+length//2
+        horizontal = filtered[:, center:center+w]
+        for dy in shifts:
+            start, stop = max(0, -dy), min(h, h-dy)
+            if stop > start:
+                combine(out[start:stop], horizontal[start+dy:stop+dy], out=out[start:stop])
+    return out
+
+
+def _focal_reduce(sub, fp, rows, cols, method, batch):
+    """Reduce the same row-major finite sequences as NumPy's scalar-window path."""
+    ry, rx = np.array(fp.shape)//2
+    padded = np.pad(sub, ((ry, ry), (rx, rx)), constant_values=np.nan)
+    row_offsets, col_offsets = np.nonzero(fp)
+    offsets = row_offsets*padded.shape[1]+col_offsets
+    bases = rows*padded.shape[1]+cols
+    result = np.empty(len(rows))
+    reducer = {'mean': np.mean, 'sum': np.sum, 'std': np.std, 'median': np.median,
+               'min': np.min, 'max': np.max}.get(method)
+    for start in range(0, len(rows), batch):
+        values = padded.ravel()[bases[start:start+batch, None]+offsets]
+        finite = np.isfinite(values)
+        counts = finite.sum(1)
+        dest = result[start:start+batch]
+        for count in np.unique(counts):
+            selected = np.flatnonzero(counts == count)
+            compact = values[selected][finite[selected]].reshape(len(selected), count)
+            if method == 'mode':
+                dest[selected] = [reduce_values(row, 'mode') for row in compact]
+            else:
+                dest[selected] = reducer(compact, axis=1)
+    return result
+
+
+def _focal_workspace(a, ds, fp, count, tile):
+    from _budget import budget, require
+
+    ry, rx = map(int, np.array(fp.shape)//2)
+    resident = 80*a.size+64*fp.size
+    per_window = 64*count+512
+    limit = budget()
+    scratch_limit = 32 << 20 if limit is None else min(32 << 20, limit-resident)
+    tile = min(tile, max(a.shape))
+    while True:
+        h, w = min(a.shape[0], tile+2*ry), min(a.shape[1], tile+2*rx)
+        scratch = 112*(h+2*ry+2)*(w+2*rx+2)
+        if tile == 1 or scratch+per_window <= scratch_limit:
+            break
+        tile = max(1, tile//2)
+    minimum = scratch+per_window
+    require(resident+minimum, basis='decoded_pixels', input=getattr(ds, 'name', 'focal'))
+    workspace = max(minimum, 32 << 20)
+    if limit is not None:
+        workspace = min(workspace, limit-resident)
+    return tile, (workspace-scratch)//per_window
+
+
 def focal(a, ds, p):
     method = n.choice(p.get('statistic', 'mean'), ('mean', 'sum', 'min', 'max', 'median', 'std', 'mode'))
     if p.get('kind') == 'categorical':
@@ -82,26 +184,121 @@ def focal(a, ds, p):
     threshold = n.finite(p.get('min_coverage', 1))
     if not 0 <= threshold <= 1:
         raise ValueError('min_coverage outside [0,1]')
+    count = int(fp.sum())
+    runs = None if count == fp.size else _footprint_runs(fp)
+    tile, batch = _focal_workspace(a, ds, fp, count, positive_integer(p.get('block_size', 256)))
     out = np.full(a.shape, np.nan)
-    for win in windows(ds.width, ds.height, positive_integer(p.get('block_size', 256))):
+    for win in windows(ds.width, ds.height, tile):
         r, c, h, w = map(int, (win.row_off, win.col_off, win.height, win.width))
         r0, r1 = max(0, r-ry), min(a.shape[0], r+h+ry)
         c0, c1 = max(0, c-rx), min(a.shape[1], c+w+rx)
         sub = a[r0:r1, c0:c1]
-        known = ndi.correlate(np.isfinite(sub).astype(float), fp.astype(float), mode='constant', cval=0)
-        available = ndi.correlate(np.ones(sub.shape), fp.astype(float), mode='constant', cval=0)
-        denom = available if boundary == 'partial' else float(fp.sum())
-        result = ndi.generic_filter(sub, lambda v: reduce_values(v, method), footprint=fp, mode='constant', cval=np.nan)
-        result[(known == 0) | (known < threshold*denom)] = np.nan
+        core = np.s_[r-r0:r-r0+h, c-c0:c-c0+w]
+        finite = np.isfinite(sub)
+        known = _focal_counts(finite, fp, runs)[core]
+        available = _focal_counts(np.ones(sub.shape, bool), fp, runs)[core] if boundary != 'pad' else count
+        good = (known > 0) & (known >= threshold*(available if boundary == 'partial' else count))
         if boundary == 'truncate':
-            result[available < fp.sum()] = np.nan
-        out[r:r+h, c:c+w] = result[r-r0:r-r0+h, c-c0:c-c0+w]
-    if not p.get('derive_missing', False):
-        out[~np.isfinite(a)] = np.nan
+            good &= available == count
+        if not p.get('derive_missing', False):
+            good &= finite[core]
+        if not good.any():
+            continue
+        dest = out[r:r+h, c:c+w]
+        if method in ('min', 'max'):
+            extrema = _focal_extrema(sub, finite, fp, runs, method)[core]
+            dest[good] = extrema[good]
+            # Native filters can select the other sign when both signed zeros occur.
+            zeros = sub[sub == 0]
+            signs = np.signbit(zeros)
+            if not (signs.any() and not signs.all()):
+                continue
+            good &= extrema == 0
+        rows, cols = np.nonzero(good)
+        dest[rows, cols] = _focal_reduce(sub, fp, rows+r-r0, cols+c-c0, method, batch)
     return out
 
 
-def fill(a, ds, p, protected, allowed):
+def _widen_distance(distance):
+    # Leave room for sqrt/squared-distance rounding in SciPy and NumPy.
+    widened = distance
+    for _ in range(8):
+        widened = np.nextafter(widened, np.inf)
+    return widened
+
+
+def _nearest_fill(out, ds, selected, positions, donor_values, tree, sampling, distance, pair_limit, resident):
+    from _budget import budget, require
+    from itertools import chain
+
+    cells = np.argwhere(selected)
+    work_pairs = 0
+    limit = budget()
+    source = getattr(ds, 'name', 'fill_holes')
+
+    def charge(count):
+        nonlocal work_pairs
+        work_pairs += count
+        if work_pairs > pair_limit:
+            raise ValueError('Exceeded max_donor_pairs')
+
+    # Outside the normal squared-distance range, use the legacy ball query.
+    bounds = np.finfo(float)
+    extreme = (min(sampling) < 4*np.sqrt(bounds.tiny)
+               or max(n*step for n, step in zip(out.shape, sampling)) > np.sqrt(bounds.max)/8)
+    batch = 4096 if limit is None else min(4096, max(1, (limit-resident)//1024))
+    fixed = 512*batch
+    require(resident+fixed, basis='decoded_pixels', input=source)
+    for start in range(0, len(cells), batch):
+        rc = cells[start:start+batch]
+        points = rc*sampling
+        if extreme:
+            rows = np.arange(len(points))
+            radii = np.full(len(rows), distance)
+        else:
+            k = min(2, tree.n)
+            charge(len(points)*k)
+            distances, ids = tree.query(points, k=list(range(1, k+1)))
+            nearest = distances[:, 0]
+            widened = _widen_distance(nearest)
+            resolved = widened < distance
+            if k > 1:
+                resolved &= distances[:, 1] > widened
+            out[tuple(rc[resolved].T)] = donor_values[ids[resolved, 0]]
+            rows = np.flatnonzero(~resolved & (nearest <= _widen_distance(distance)))
+            radii = np.minimum(widened[rows], distance)
+        if not len(rows):
+            continue
+        # Only unresolved near ties or radius-boundary cases enumerate donors.
+        query = points[rows]
+        counts = tree.query_ball_point(query, radii, return_length=True)
+        charge(int(counts.sum()))
+        # Limit both Python candidate lists and the arrays built from them.
+        capacity = 16*2**20 if limit is None else min(16*2**20, limit-resident-fixed)
+        max_count = int(counts.max())
+        require(resident+fixed+128*max_count, basis='decoded_pixels', input=source)
+        max_pairs = max(max_count, capacity//128)
+        prefix = np.r_[0, counts.cumsum()]
+        i = 0
+        while i < len(rows):
+            j = int(np.searchsorted(prefix, prefix[i]+max_pairs, side='right'))-1
+            size = int(prefix[j]-prefix[i])
+            if size:
+                candidates = tree.query_ball_point(query[i:j], radii[i:j])
+                ids = np.fromiter(chain.from_iterable(candidates), dtype=np.intp, count=size)
+                indices = np.repeat(np.arange(j-i), counts[i:j])
+                d = np.linalg.norm(positions[ids]-query[i:j][indices], axis=1)
+                min_distances = np.full(j-i, np.inf)
+                np.minimum.at(min_distances, indices, d)
+                winners = np.full(j-i, tree.n, dtype=np.intp)
+                np.minimum.at(winners, indices, np.where(d == min_distances[indices], ids, tree.n))
+                found = winners < tree.n
+                out[tuple(rc[rows[i:j][found]].T)] = donor_values[winners[found]]
+            i = j
+    return work_pairs
+
+
+def fill(a, ds, p, protected, allowed, details=None):
     kind = n.choice(p['kind'], ('continuous', 'categorical'))
     method = n.choice(p['method'], ('nearest', 'idw'))
     if kind == 'categorical':
@@ -123,28 +320,39 @@ def fill(a, ds, p, protected, allowed):
     eligible[np.unique(holes[protected | ~allowed])] = False
     selected = eligible[holes]
     donors = np.isfinite(a) & allowed & ~protected
+    if details is not None:
+        details.update(budget_policy='nearest_candidates_examined' if method == 'nearest' else 'radius_candidates',
+                       work_pairs=0)
     out = a.copy()
     if not donors.any() or not selected.any():
         return out
+    pair_limit = positive_integer(p.get('max_donor_pairs', 2000000))
+    donor_count, selected_count = np.count_nonzero(donors), np.count_nonzero(selected)
+    from _budget import require
+    # Includes labels/masks, decoded and encoded arrays, and a conservative tree allowance.
+    resident = 80*a.size+80*donor_count+32*selected_count
+    require(resident, basis='decoded_pixels', input=getattr(ds, 'name', 'fill_holes'))
     positions = np.argwhere(donors)*sampling
     tree = cKDTree(positions)
     donor_values = a[donors]
-    budget = positive_integer(p.get('max_donor_pairs', 2000000))
-    for r, c in np.argwhere(selected):
-        point = np.array([r, c])*sampling
-        ids = tree.query_ball_point(point, distance)
-        budget -= len(ids)
-        if budget < 0:
-            raise ValueError('Exceeded max_donor_pairs')
-        if not ids:
-            continue
-        ids = np.array(sorted(ids))
-        d = np.linalg.norm(positions[ids]-point, axis=1)
-        if method == 'nearest':
-            out[r, c] = donor_values[ids[np.argmin(d)]]
-        else:
-            weights = (d.min()/d)**2
-            out[r, c] = np.dot(weights, donor_values[ids])/weights.sum()
+    if method == 'nearest':
+        work_pairs = _nearest_fill(out, ds, selected, positions, donor_values, tree, sampling, distance,
+                                   pair_limit, resident)
+    else:
+        work_pairs = 0
+        for r, c in np.argwhere(selected):
+            point = np.array([r, c])*sampling
+            ids = tree.query_ball_point(point, distance)
+            work_pairs += len(ids)
+            if work_pairs > pair_limit:
+                raise ValueError('Exceeded max_donor_pairs')
+            if ids:
+                ids = np.array(sorted(ids))
+                d = np.linalg.norm(positions[ids]-point, axis=1)
+                weights = (d.min()/d)**2
+                out[r, c] = np.dot(weights, donor_values[ids])/weights.sum()
+    if details is not None:
+        details['work_pairs'] = work_pairs
     return out
 
 
@@ -182,7 +390,7 @@ def process(operation, datasets, p, stage, stack):
                    area_method='projected planar square metres when area reported', parameters=p)
     grid = ds
     if operation == 'fill_holes':
-        out = fill(a, ds, p, protected, allowed)
+        out = fill(a, ds, p, protected, allowed, details)
     elif operation == 'focal':
         out = focal(a, ds, p)
     elif operation == 'aggregate':

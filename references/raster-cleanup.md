@@ -6,7 +6,7 @@
 
 要求自包含、已知 CRS、北向上栅格；多个输入必须 CRS、原点、分辨率和宽高完全一致，错格先显式 align。`band` 默认 1；NoData、内部掩膜及非有限值统一缺失，有效 0 保留。类别值要求精确整数，类别 0 是普通类别。面积与米距离要求可验证的投影单位；面积为投影平面平方米，不做地面比例尺改正或椭球面积。
 
-默认 `max_elements=10000000` 限制输入数组元素数量，沿用 `max_pixels` 上限；全量读入有界数组，不声称流式内存。邻域统计按 `block_size`（默认 256）逐输出窗口加 halo，跨块与全量结果相同；连通标记与借值为全局操作，`block_size` 在这些操作中仅改变写后回读窗口，不进行块内独立标记。`max_window_cells=10001` 限制邻域，`max_donor_pairs=2000000` 限制空洞借值候选总数，`max_intersections=2000000` 限制精确覆盖求交。
+默认 `max_elements=10000000` 限制输入数组元素数量，沿用 `max_pixels` 上限；全量读入有界数组，不声称流式内存。邻域统计按 `block_size`（默认 256）逐输出窗口加 halo，跨块与全量结果相同；连通标记与借值为全局操作，`block_size` 在这些操作中仅改变写后回读窗口，不进行块内独立标记。`max_window_cells=10001` 限制邻域，`max_donor_pairs=2000000` 限制空洞借值的候选工作量，`max_intersections=2000000` 限制精确覆盖求交。
 
 修补/邻域/碎斑/形态操作可传 `protected` 与 `scope` 栅格路径：保护图非零或缺失处不改；scope 只有有限非零处允许改变。填洞与碎斑借值也限于 scope 且不使用受保护像元；保护范围须由调用者提供，程序不会识别业务重要岛屿。它们不作为地形障碍或拓扑借值屏障，距离按像元中心直线测量。
 
@@ -14,7 +14,7 @@
 
 ## 整理与邻域
 
-- **`fill_holes`**：必填 `kind:continuous|categorical`、`method:nearest|idw`、`max_hole_pixels`、`max_distance_m`。`connectivity:4|8` 默认 4，按原始缺失连通分量判断；接触栅格外边缘、超尺寸、含保护像元或越 scope 的整个空洞不填。每个符合条件像元仅借用原输入有效像元，不级联借用新值；无距离内供体继续缺失。连续可选最近邻或距离平方反比，类别只允许最近邻。最近等距按原始行列顺序破平局。距离门槛可能使空洞仅部分填补，修补掩膜保留真实范围。
+- **`fill_holes`**：必填 `kind:continuous|categorical`、`method:nearest|idw`、`max_hole_pixels`、`max_distance_m`。`connectivity:4|8` 默认 4，按原始缺失连通分量判断；接触栅格外边缘、超尺寸、含保护像元或越 scope 的整个空洞不填。每个符合条件像元仅借用原输入有效像元，不级联借用新值；无距离内供体继续缺失。连续可选最近邻或距离平方反比，类别只允许最近邻。最近等距按原始行列顺序破平局。距离门槛可能使空洞仅部分填补，修补掩膜保留真实范围。nearest 的候选预算按每次近邻查询请求的候选数、以及仅在平局或距离边界复查时返回的候选数计费；IDW 按半径内全部候选计费。记录中的 `budget_policy` 和 `work_pairs` 给出实际口径及消耗。
 - **`focal`**：显式 `kind`，`statistic:mean|sum|min|max|median|std|mode`（std 为总体标准差）；类别仅 mode，众数等频取最小类别。使用奇数 `size` 方窗，或 `radius_m` 像元中心圆形范围，非方像元按实际水平距离。`min_coverage` 在 [0,1]，默认 1。`boundary:partial` 按实际图内邻域计覆盖；`pad` 将图外当缺失计入分母；`truncate` 丢弃不完整边缘窗口。原缺失默认继续缺失，只有显式 `derive_missing:true` 才允许生成邻域派生值，并记录插补标记。
 - **`aggregate`**：必填 `factor`、`kind`、`statistic`、`boundary:partial|pad|truncate`，支持相同统计量和有效覆盖门槛。原点不变，像元边长乘 factor。partial 保留不足块并按实际图内大小计覆盖；pad 保留不足块但按完整块大小计覆盖；truncate 删除右/下不足块。保留不足块时输出末格外边界可能扩展到原图外，`coverage.tif` 明确有效比例，不伪造图外样本。普通 sum 为有效值总和，非守恒换格；总量跨格网转移使用 E 的 redistribute。
 
