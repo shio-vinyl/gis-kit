@@ -21,13 +21,14 @@ from rasterio.warp import reproject, calculate_default_transform, transform_boun
 from rasterio.windows import Window, transform as window_transform, from_bounds as window_from_bounds
 from rasterio.transform import Affine
 from rasterio.merge import merge
-from shapely.geometry import box, mapping
+from shapely.geometry import mapping
 from _budget import check_raster, check_vector, raster_bytes, require
 from _daily import stable
 from _core import report_warnings, reproject as reproject_vector, write_record
 from _delivery import fact
 from _delivery import fingerprint, implementation_hashes
 from _grid import band_data, band_matches, check_band, clip_grid_to_world, grid_facts, guard_pixels, inspect, pole_outside_target, positive_integer, warp_can_stream, warp_output_type, windows
+from _raster_coverage import FractionalCoverage, TILE_SIZE, check_cell_areas
 import _raster_numeric as numeric
 import _raster_cleanup as cleanup
 
@@ -53,25 +54,41 @@ def warp_window(ds, bounds):
     return Window(col0,row0,col1-col0,row1-row0)
 
 
+def zonal_weights(ds, geometry, mode, size):
+    if mode == 'fractional':
+        coverage = FractionalCoverage(geometry)
+        for block in coverage.blocks(ds.transform, ds.width, ds.height, size):
+            transform = window_transform(block, ds.transform)
+            for row, col, weights in coverage.tiles(transform, 0, int(block.height), 0, int(block.width)):
+                height, width = weights.shape
+                yield Window(block.col_off + col, block.row_off + row, width, height), weights
+    else:
+        for block in windows(ds.width, ds.height, size):
+            transform = window_transform(block, ds.transform)
+            shape = int(block.height), int(block.width)
+            yield block, geometry_mask([mapping(geometry)], shape, transform, invert=True, all_touched=mode == 'all_touched')
+
+
 def zonal(ds,zones,p,facts=None):
     stable(zones,p['id']); zones=reproject_vector(zones,ds.crs,purpose='align',facts=facts)
     if not zones.geom_type.isin(['Polygon','MultiPolygon']).all() or not zones.geometry.is_valid.all(): raise ValueError('Valid polygon zones required')
     mode=p.get('method','center')
     if mode not in ('center','all_touched','fractional'): raise ValueError('Unknown pixel coverage method')
     if mode=='fractional' and not ds.crs.is_projected: raise ValueError('Fractional planar coverage requires projected raster CRS')
-    records=[]; band=positive_integer(p.get('band',1))
+    records=[]; band=positive_integer(p.get('band',1)); size=positive_integer(p.get('block_size',256))
+    if len(zones):
+        check_band(ds,band)
+        dtype=np.dtype(ds.dtypes[band-1])
+        if mode=='fractional':
+            check_cell_areas(ds.transform,ds.width,ds.height,size)
+            if dtype.kind in 'iu' and dtype.itemsize==8:
+                # Preserve band-wide exact float64 validation when coverage skips blocks.
+                for block in windows(ds.width,ds.height,min(size,TILE_SIZE)):
+                    band_data(ds,band,block)
     for _,zone in zones.iterrows():
         total=0.; weight=0.; count=0; low=math.inf; high=-math.inf; hist={}
-        for window in windows(ds.width,ds.height,positive_integer(p.get('block_size',256))):
-            t=window_transform(window,ds.transform); values=band_data(ds,band,window)
-            if mode=='fractional':
-                weights=np.zeros(values.shape)
-                for r,c in np.ndindex(values.shape):
-                    x,y=t*(c,r); x2,y2=t*(c+1,r+1)
-                    pixel=box(x,y2,x2,y)
-                    weights[r,c]=zone.geometry.intersection(pixel).area/pixel.area
-            else:
-                weights=geometry_mask([mapping(zone.geometry)],values.shape,t,invert=True,all_touched=mode=='all_touched').astype(float)
+        for window,weights in zonal_weights(ds,zone.geometry,mode,size):
+            values=band_data(ds,band,window)
             valid=(~np.ma.getmaskarray(values)) & (weights>0)
             v=values.data[valid]; w=weights[valid]
             total+=float(np.sum(v*w)); weight+=float(w.sum()); count+=len(v)
