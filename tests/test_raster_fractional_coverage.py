@@ -8,6 +8,7 @@ import pytest
 import rasterio as rio
 import shapely
 from rasterio.transform import from_origin
+from rasterio.windows import Window
 from rasterio.windows import transform as window_transform
 from shapely.affinity import affine_transform
 from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon, box
@@ -114,20 +115,33 @@ def test_cell_corner_contact_and_original_intersection_guard():
         coverage(geometry, ds, 'fractional', [15])
 
 
-def test_high_origin_sliver_clips_binary64_coordinates_before_measuring_support():
+@pytest.mark.parametrize('size', [None, 3])
+def test_high_origin_sliver_clips_binary64_coordinates_before_measuring_support(size):
     transform = from_origin(1e9, 1e9, 0.013, 0.021)
     geometry = affine_transform(Polygon([(1, 3), (7, 9), (10, 3)]),
                                 [transform.a, 0, 0, -transform.e, transform.c, transform.f + 32*transform.e])
     ds = grid(transform, 32, 32)
-    actual = coverage(geometry, ds, 'fractional', [1024])
-    reference = geos_reference(geometry, ds)
+    actual = np.zeros((32, 32))
+    if size is None:
+        actual = coverage(geometry, ds, 'fractional', [1024])
+    else:
+        for window, weights in raster.zonal_weights(ds, geometry, 'fractional', size):
+            actual[window.toslices()] = weights
+    reference = geos_reference(geometry, ds, size)
     areas = []
     for r, c in np.argwhere((actual > 0) & (reference == 0)):
-        x, y = transform * (int(c), int(r))
-        x1, y1 = transform * (int(c) + 1, int(r) + 1)
+        col, row = int(c), int(r)
+        cell_transform = transform
+        if size is not None:
+            c0, r0 = col // size * size, row // size * size
+            cell_transform = window_transform(Window(c0, r0, size, size), transform)
+            col, row = col - c0, row - r0
+        x, y = cell_transform * (col, row)
+        x1, y1 = cell_transform * (col + 1, row + 1)
         area = rational_clip_area(list(geometry.exterior.coords), x, y1, x1, y)
+        denominator = abs(transform.determinant) if size is None else (x1 - x) * (y - y1)
         assert area > 0
-        assert actual[r, c] == float(area / Fraction(abs(transform.determinant)))
+        assert actual[r, c] == float(area / Fraction(denominator))
         areas.append(area)
     assert areas
 

@@ -200,7 +200,7 @@ class FractionalCoverage:
                 yield Window(c, r, min(size, width - c), min(size, height - r))
 
     def tiles(self, transform, row0, row1, col0, col1, *, nominal_area=None):
-        """Yield offsets and fractions, with at most one bounded result tile live."""
+        """Yield offsets and fractions using bounded result tiles."""
         if not self.rings:
             return
         west, south, east, north = self.bounds
