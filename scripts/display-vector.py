@@ -91,17 +91,13 @@ def to_mercator(geometries):
     return shapely.transform(geometries, forward)
 
 
-def decimals_for(mpp):
-    """Decimal places of a degree that resolve about a twentieth of a pixel (at most 6)."""
-    return max(1, min(6, math.ceil(-math.log10(mpp / 20 / 111320))))
-
-
-def to_geographic(geometry, decimals):
+def to_geographic(geometry):
     import numpy as np
     import shapely
 
     def inverse(coords):
-        return np.round(np.column_stack([np.degrees(coords[:, 0] / R), np.degrees(2 * np.arctan(np.exp(coords[:, 1] / R)) - np.pi / 2)]), decimals)
+        return np.column_stack([np.degrees(coords[:, 0] / R), np.degrees(2 * np.arctan(np.exp(coords[:, 1] / R)) - np.pi / 2)])
+
     return shapely.transform(geometry, inverse)
 
 
@@ -112,14 +108,6 @@ def polygons(geometry):
     if geometry.geom_type == 'Polygon':
         return [geometry]
     return [part for child in getattr(geometry, 'geoms', []) for part in polygons(child)]
-
-
-def lines(geometry):
-    if geometry is None or geometry.is_empty:
-        return []
-    if geometry.geom_type == 'LineString':
-        return [geometry]
-    return [part for child in getattr(geometry, 'geoms', []) for part in lines(child)]
 
 
 def read_source(source, layer, id_field, fields, bbox):
@@ -152,67 +140,58 @@ def read_source(source, layer, id_field, fields, bbox):
 
 
 def generalise(frame, rect, mpp, tolerance_px, min_area_px, keep_rows=()):
-    """Clip, drop small parts, coverage-simplify, then derive land boundaries and the coastline (all in metres).
-    Units in keep_rows that would vanish keep their largest part: a required small unit (Malta in an
-    EU map) is shown exaggerated rather than silently left out."""
+    """Drop small parts before simplifying the clipped coverage; derive lines from output faces."""
     import numpy as np
     import shapely
-    min_area = min_area_px * mpp ** 2
-    clipped = shapely.clip_by_rect(to_mercator(np.asarray(frame.geometry.values, dtype=object)), *rect)
+    from _coverage import SharedEdges, simplify_coverage, validate_coverage
+
+    # Fixed precision is used only by clipping, so opposite traversal directions
+    # compute the identical cut of a shared segment. The grid is at least
+    # a few machine units at these coordinates.
+    grid = max(mpp * 1e-8, 4 * math.ulp(max(map(abs, rect))))
+    extent = shapely.set_precision(shapely.box(*rect), grid)
+    xmin, ymin, xmax, ymax = extent.bounds
+    projected = to_mercator(np.asarray(frame.geometry.values, dtype=object))
+    clipped = shapely.intersection(shapely.make_valid(projected), extent, grid_size=grid)
     counts = {'source_vertices': int(shapely.get_num_coordinates(clipped).sum()), 'parts_dropped': 0}
-    # Drop small parts first: they are most of the vertices, and no other unit shares their edges.
-    kept = []
-    for row, geometry in enumerate(shapely.make_valid(clipped)):
+    min_area = min_area_px * mpp ** 2
+    kept = {}
+    for row, geometry in enumerate(clipped):
         parts = polygons(geometry)
         large = [part for part in parts if part.area >= min_area]
         if not large and parts and row in keep_rows:
             large = [max(parts, key=lambda part: part.area)]
         counts['parts_dropped'] += len(parts) - len(large)
-        kept.append(shapely.MultiPolygon(large) if large else shapely.MultiPolygon())
-    tolerance = tolerance_px * mpp
-    try:
-        simplified = shapely.coverage_simplify(np.asarray(kept, dtype=object), tolerance)
-    except shapely.errors.GEOSException:
-        simplified = shapely.simplify(np.asarray(kept, dtype=object), tolerance, preserve_topology=True)
-    grid = mpp / 20
-    areas = []
-    for row, geometry in enumerate(simplified):
-        candidates = polygons(shapely.make_valid(shapely.set_precision(geometry, grid)))
-        parts = [part for part in candidates if part.area >= min_area or (row in keep_rows and part.area > 0)]
-        counts['parts_dropped'] += len(polygons(geometry)) - len(parts)
-        areas.append(shapely.MultiPolygon(parts) if parts else None)
-    # The union, closed over sub-pixel gaps between neighbours; its outline is the coastline. Closed in
-    # floating precision: on the 1/20-pixel grid the inward buffer can collapse to nothing for a snap of
-    # a few cells (0.16 px, the print profile at 300 dpi, did on two squares).
-    snap = tolerance
-    present = [area for area in areas if area is not None]
-    union = shapely.set_precision(shapely.union_all(present), 0).buffer(snap, join_style='mitre').buffer(-snap, join_style='mitre') if present else shapely.Polygon()
-    outline = union.boundary
-    # Land boundaries: the part of each unit's outline lying along another unit (a sub-pixel gap or
-    # overlap between neighbours still counts), taken once per pair, without the coast near its ends.
-    along_coast = outline.buffer(mpp / 10)
-    tree = shapely.STRtree([area if area is not None else shapely.Point() for area in areas])
-    boundaries = []
-    for i, area in enumerate(areas):
-        if area is None:
-            continue
-        for j in sorted(int(k) for k in tree.query(area.buffer(snap))):
-            if j <= i or areas[j] is None:
-                continue
-            shared = shapely.difference(shapely.intersection(area.boundary, areas[j].buffer(snap)), along_coast)
-            segments = [segment for segment in lines(shapely.line_merge(shapely.union_all(lines(shared)))) if segment.length >= mpp] if lines(shared) else []
-            if segments:
-                boundaries.append((i, j, shapely.MultiLineString(segments)))
-    # Coastline: that outline without the clipping frame.
-    frame_edge = shapely.box(*rect).boundary.buffer(mpp / 2)
-    coast = [segment for segment in lines(shapely.line_merge(shapely.difference(outline, frame_edge))) if segment.length >= mpp]
-    counts['display_vertices'] = int(sum(shapely.get_num_coordinates(area) for area in present))
-    return areas, boundaries, coast, counts
+        if large:
+            kept[row] = shapely.MultiPolygon(large)
+    areas = [None] * len(frame)
+    if not kept:
+        return areas, [], [], {**counts, 'display_vertices': 0}
+
+    def on_frame(point):
+        return point[0] in (xmin, xmax) or point[1] in (ymin, ymax)
+
+    original = np.asarray(list(kept.values()), dtype=object)
+    simplified, _ = simplify_coverage(original, tolerance_px * mpp, simplify_boundary=True, lock=on_frame)
+    geographic = to_geographic(simplified)
+    if not shapely.is_valid(geographic).all() or not shapely.coverage_is_valid(geographic):
+        # Straight segments in GeoJSON can cross after a nonlinear reprojection.
+        geographic = to_geographic(original)
+    validate_coverage(geographic)
+
+    west, south, east, north = to_geographic(extent).bounds
+    boundaries, coast = SharedEdges(geographic).linework((west, south, east, north))
+    rows = list(kept)
+    for row, geometry in zip(rows, geographic):
+        areas[row] = geometry
+    counts['display_vertices'] = int(shapely.get_num_coordinates(geographic).sum())
+    return areas, [(rows[i], rows[j], shapely.MultiLineString(shapely.get_parts(g)))
+                   for i, j, g in boundaries], coast, counts
 
 
-def feature(geometry, properties, decimals):
+def feature(geometry, properties):
     from shapely.geometry import mapping
-    return {'type': 'Feature', 'properties': properties, 'geometry': mapping(to_geographic(geometry, decimals))}
+    return {'type': 'Feature', 'properties': properties, 'geometry': mapping(geometry)}
 
 
 def write_geojson(path, features):
@@ -229,7 +208,7 @@ def plain(value):
 
 
 def cache_key(identity, parameters, view):
-    text = json.dumps({'tool': 'display-vector', 'version': VERSION, 'source': identity, 'parameters': parameters, 'view': view}, sort_keys=True)
+    text = json.dumps({'tool': 'display-vector', 'version': VERSION, 'algorithm': 'shared_edges', 'source': identity, 'parameters': parameters, 'view': view}, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -250,7 +229,7 @@ def execute(args):
     mpp, rect = frame_of(view, args.margin)
     west, south = geographic(rect[0], rect[1])
     east, north = geographic(rect[2], rect[3])
-    bbox = [round(value, 6) for value in (west, south, east, north)]
+    bbox = [west, south, east, north]
     key = cache_key(identity, parameters, view)
     cached = Path(args.cache) / f'display-vector-{key}' if args.cache else None
     with bundle(args.output) as stage:
@@ -265,14 +244,15 @@ def execute(args):
                 raise ValueError('No features inside the view')
             keep_rows = {i for i, value in enumerate(frame[id_name]) if str(plain(value)) in keep}
             areas, boundaries, coast, counts = generalise(frame, rect, mpp, tolerance_px, min_area_px, keep_rows)
-            counts['kept_small'] = sorted(str(plain(frame.at[i, id_name])) for i in keep_rows if areas[i] is not None and areas[i].area < min_area_px * mpp ** 2)
+            from shapely import area
+            counts['kept_small'] = sorted(str(plain(frame.at[i, id_name])) for i in keep_rows
+                                          if areas[i] is not None and area(to_mercator(areas[i])) < min_area_px * mpp ** 2)
             ids = [plain(value) for value in frame[id_name]]
-            decimals = decimals_for(mpp)
-            area_features = [feature(area, {id_name: ids[i], **{field: plain(frame.at[i, field]) for field in fields}}, decimals)
+            area_features = [feature(area, {id_name: ids[i], **{field: plain(frame.at[i, field]) for field in fields}})
                              for i, area in enumerate(areas) if area is not None]
             write_geojson(stage / 'areas.geojson', area_features)
-            write_geojson(stage / 'boundaries.geojson', [feature(geometry, {'a': ids[i], 'b': ids[j]}, decimals) for i, j, geometry in boundaries])
-            write_geojson(stage / 'coast.geojson', [feature(segment, {}, decimals) for segment in coast])
+            write_geojson(stage / 'boundaries.geojson', [feature(geometry, {'a': ids[i], 'b': ids[j]}) for i, j, geometry in boundaries])
+            write_geojson(stage / 'coast.geojson', [feature(segment, {}) for segment in coast])
             dropped = [ids[i] for i, area in enumerate(areas) if area is None]
             counts = {**counts, 'areas': len(area_features), 'units_dropped': dropped, 'boundaries': len(boundaries), 'coast': len(coast)}
             warnings = [f'{len(dropped)} units are smaller than {min_area_px} px² at this scale and were left out: {", ".join(map(str, dropped))}'] if dropped else []
@@ -290,7 +270,7 @@ def execute(args):
         manifest = {'contract': 'display-vector', 'schema_version': 1,
                     'view': {**view, 'meters_per_pixel': round(mpp, 3), 'bbox': bbox},
                     'display': {'profile': args.profile, **({'dpi': dpi} if dpi else {}), 'tolerance_px': tolerance_px, 'min_area_px': min_area_px,
-                                'margin': args.margin, 'precision_degrees': 10 ** -decimals_for(mpp)},
+                                'margin': args.margin, 'precision_degrees': None},
                     'files': files, 'counts': counts,
                     'source': {'name': source.name, 'layer': layer, 'id_field': id_name, 'id_generated': args.id_field is None, 'fields': fields, 'attribution': args.attribution,
                                'bytes': stat.st_size, 'modified': datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(timespec='seconds')},
@@ -302,7 +282,7 @@ def execute(args):
                                             'files': files, 'counts': counts, 'warnings': warnings,
                                             'finished_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
                                             'assumptions': ['Generalised for the stated view only: zoom, size and centre fix the pixel size',
-                                                            'Land boundaries are edges two units share (within the simplification tolerance); the source boundaries are not reviewed here',
+                                                            'Land boundaries are exact shared edges of the display faces; the source boundaries are not reviewed here',
                                                             'Display geometry; do not measure, overlay or analyse it',
                                                             *([f'No --id-field: units and both sides of each boundary are named by {GENERATED_ID}, the source feature id, '
                                                                'unique within this source only; do not join other data on it'] if args.id_field is None else [])]})

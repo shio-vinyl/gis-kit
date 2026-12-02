@@ -200,3 +200,54 @@ def test_label_omissions_are_recorded(tmp_path):
     p=tmp_path/'p.json';p.write_text(json.dumps({'id':'id','scale':1000,'map_width_mm':100,'map_height_mm':100,'dpi':100,'label_collision_policy':'omit'}), encoding='utf-8')
     module('cartographic-map').execute(src,p,tmp_path/'out');r=json.loads((tmp_path/'out/record.json').read_text(encoding='utf-8'))
     assert not r['label_audit']['overlaps'] and len(r['label_audit']['suppressed'])==1 and r['status']=='complete'
+
+
+def test_complex_buildings_and_courtyard_fit_with_hard_limits():
+    import shapely
+    from shapely.affinity import translate
+
+    def wiggle(ring):
+        points = []
+        for a, b in zip(ring, ring[1:] + ring[:1]):
+            dx, dy = np.asarray(b) - a
+            length = np.hypot(dx, dy)
+            midpoint = (np.asarray(a) + b) / 2 + .08 * np.array([-dy, dx]) / length
+            points.extend([a, midpoint])
+        return points
+
+    l = [(0, 0), (8, 0), (8, 3), (3, 3), (3, 8), (0, 8)]
+    u = [(0, 0), (9, 0), (9, 8), (6, 8), (6, 3), (3, 3), (3, 8), (0, 8)]
+    t = [(3, 0), (6, 0), (6, 5), (10, 5), (10, 8), (0, 8), (0, 5), (3, 5)]
+    outer = [(0, 0), (9, 0), (9, 9), (0, 9)]
+    inner = [(3, 3), (6, 3), (6, 6), (3, 6)]
+    shapes = [Polygon(wiggle(ring)) for ring in (l, u, t)] + [Polygon(wiggle(outer), [wiggle(inner)])]
+    source = frame([translate(g, i * 14) for i, g in enumerate(shapes)], id=['l', 'u', 't', 'court'])
+    p = {'id': 'id', 'method': 'regularize_buildings', 'max_displacement_m': .18, 'max_area_change_m2': 3}
+    result, details = c.generalize(source, p)
+    assert all(row['reason'] == 'orthogonal_candidate' for row in details['decisions'])
+    for before, after in zip(source.set_index('id').loc[result.id].geometry, result.geometry):
+        assert shapely.get_num_coordinates(after) < shapely.get_num_coordinates(before)
+        assert shapely.hausdorff_distance(before.boundary, after.boundary, densify=.1) <= .18
+        assert abs(before.area - after.area) <= 3
+        assert len(before.interiors) == len(after.interiors)
+        for ring in (after.exterior, *after.interiors):
+            vectors = np.diff(np.asarray(ring.coords), axis=0)
+            dots = np.einsum('ij,ij->i', vectors, np.roll(vectors, 1, axis=0))
+            assert np.allclose(dots, 0, atol=1e-8)
+
+
+def test_close_buildings_resolve_conflicts_locally():
+    from shapely.affinity import translate
+
+    left = Polygon([(0, 0), (5, 0), (5.3, 6), (.3, 6)])
+    right = translate(left, xoff=5.015)
+    touching = box(20, 0, 24, 4)
+    neighbor = Polygon([(24, 0), (28, 0), (28.1, 4), (24, 4)])
+    source = frame([left, right, touching, neighbor], id=['a', 'b', 'c', 'd'])
+    p = {'id': 'id', 'method': 'regularize_buildings', 'max_displacement_m': .3, 'max_area_change_m2': 1}
+    result, details = c.generalize(source, p)
+    assert set(d['reason'] for d in details['decisions']) >= {'neighbor_conflict', 'shared_edge_protected'}
+    assert result.geometry.iloc[0].intersection(result.geometry.iloc[1]).area == 0
+    assert all(result.geometry.iloc[i].equals(source.geometry.iloc[i]) for i in (2, 3))
+    reordered, _ = c.generalize(source.iloc[::-1], p)
+    assert result.geometry.equals(reordered.geometry)

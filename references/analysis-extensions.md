@@ -51,9 +51,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 gis-kit/scripts/raster.py zonal input.tif --pa
 - `near_duplicates`：Hausdorff 距离阈值内的候选对，不删除对象。
 - `precision`：Shapely 精度网格；`snap`：向 `--right` 参考几何的有限吸附。输出前后 WKT、位移、面积、部件和孔洞变化；空塌缩/无效结果拒绝。结果包 hold，业务规则未自动通过。
 - `split_edges`：Shapely 线网求并拆边，保留多来源 ID；不自动决定语义连接，候选需另行审核。
-- `coverage_simplify`：使用 Shapely ≥2.1 / GEOS ≥3.12 原生覆盖简化；环境见 [依赖说明](runtime-environment.md)。要求有效、非重叠且共享边顶点匹配的 Polygon/MultiPolygon 集合，计算前后均验证整体 coverage。默认 `simplify_boundary: false` 仅简化内部共享边，严格保持整体外轮廓及孔洞；显式 true 才允许简化外边界。可选 `gap_width_m`（默认 0）检测窄缝；默认允许真实孔洞，不能把有效 coverage 解释成无孔洞。
-
-`tolerance_m` 是 Visvalingam–Whyatt 面积导出的简化尺度，**不是最大位移保证**。采用时使用独立位移与面积限额。报告保存前后顶点数、整体范围变化、CRS、后端版本及每对象影响，输出仍为 hold 候选。来源 ID 排序后整批计算，再恢复原顺序。语义依据：[coverage_simplify](https://shapely.readthedocs.io/en/stable/reference/shapely.coverage_simplify.html)、[coverage_is_valid](https://shapely.readthedocs.io/en/stable/reference/shapely.coverage_is_valid.html)。
+- `coverage_simplify` 要求有效、非重叠且共享边顶点匹配的二维 Polygon/MultiPolygon，计算前后均验证覆盖。默认 `simplify_boundary: false` 仅简化内部边并保持外轮廓及孔洞。显式 true 允许简化单侧边。可选 `gap_width_m` 检测窄缝，默认 0，允许真实空隙。
+- 提供 `max_displacement_m` 启用受约束模式。共边图固定接点，每条链只简化一次。原折线到替换弦的最大距离为连续双向 Hausdorff 上界。可选 `max_area_change_m2` 对每个要素限制绝对面积差，0 表示面积必须相等。越过红线或破坏覆盖的边链会降低简化幅度或保留原状。报告为每个对象记录 `displacement_bound_m`。
+- 只提供 `tolerance_m` 时沿用 GEOS Visvalingam–Whyatt 面积尺度。报告保留前后顶点数、覆盖范围变化、CRS、后端版本与要素影响。两种模式的结果均为待审候选。
 
 `cleanup_adopt` 只采用同一组稳定 ID 的候选几何，保留原属性。必须显式提供 `approved_by/source_sha256/candidate_sha256/max_displacement_m/max_area_change_m2/rules`，可选 `allow_structure_change`（默认 false）；SHA-256 必须绑定两份文件。`rules` 使用日常规则列表，对前后重新检查，采用后必须全通过；跨表规则此入口不支持，不能省略它们冒充业务验收。拆边产生新 ID 的候选不能用该入口采用。
 

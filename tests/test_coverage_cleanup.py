@@ -132,3 +132,30 @@ class CoverageCleanupTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+def test_constrained_displacement_area_and_readback(tmp_path):
+    source = fixture()
+    path = tmp_path / 'coverage.gpkg'
+    source.to_file(path)
+    p = {'id': 'id', 'method': 'coverage_simplify', 'max_displacement_m': 0.2, 'max_area_change_m2': 0.2}
+    dest, record = cli(tmp_path, 'bounded', 'cleanup', path, p)
+    result = gpd.read_file(dest / 'result.gpkg')
+    validate_coverage(result.geometry.to_numpy())
+    details = record['details']
+    assert details['coverage']['vertices_after'] < details['coverage']['vertices_before']
+    assert result.geometry.union_all().equals(source.geometry.union_all())
+    for before, after, impact in zip(source.geometry, result.geometry, details['impacts']):
+        assert abs(before.area - after.area) <= p['max_area_change_m2']
+        assert shapely.hausdorff_distance(before.boundary, after.boundary, densify=.1) <= p['max_displacement_m']
+        assert impact['displacement_bound_m'] <= p['max_displacement_m']
+
+    # A tighter bound must not remove the zigzag, even with a generous area budget.
+    limited, _ = cleanup(source, None, {**p, 'max_displacement_m': .02})
+    assert all(before.equals(after) for before, after in zip(source.geometry, limited.geometry))
+    zero, _ = cleanup(source, None, {**p, 'max_area_change_m2': 0})
+    assert all(before.area == after.area for before, after in zip(source.geometry, zero.geometry))
+    reversed_source = source.iloc[::-1].copy()
+    reversed_source.geometry = shapely.reverse(reversed_source.geometry.to_numpy())
+    reversed_result, _ = cleanup(reversed_source, None, p)
+    assert all(before.equals(after) for before, after in zip(result.geometry, reversed_result.geometry.iloc[::-1]))

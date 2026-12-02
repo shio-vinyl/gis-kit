@@ -1,9 +1,11 @@
 """Bounded analysis extensions using the existing daily bundle contract."""
 import json
+import math
 import numpy as np
 import pandas as pd
 import geopandas as gpd
 import shapely
+from _coverage import simplify_coverage, validate_coverage
 from _core import reproject
 from _daily import stable, metric
 from _metric import analysis_frames
@@ -109,31 +111,24 @@ def time_slice(frame,p):
     return frame.loc[keep].copy(),{'interval':'[start,end)','unknown_policy':policy,'unknown_ids':frame.loc[unknown,p['id']].astype(str).tolist()}
 
 
-def validate_coverage(geometries, gap_width=0.0):
-    """Fail closed before GEOS coverage operations (which otherwise trust inputs)."""
-    if (not all(callable(getattr(shapely, name, None)) for name in
-                ('coverage_simplify', 'coverage_is_valid', 'coverage_invalid_edges'))
-            or tuple(shapely.geos_version) < (3, 12, 0)):
-        raise ValueError('coverage_simplify requires Shapely 2.1 / GEOS 3.12; no per-polygon fallback')
-    if len(geometries) == 0 or any(g is None or g.is_empty or not g.is_valid
-                                  or g.geom_type not in ('Polygon', 'MultiPolygon') for g in geometries):
-        raise ValueError('Coverage requires nonempty valid Polygon/MultiPolygon inputs')
-    if any(g.has_z for g in geometries) or (hasattr(shapely, 'has_m') and np.any(shapely.has_m(geometries))):
-        raise ValueError('Coverage requires explicit 2D geometries; Z/M is not discarded')
-    if not np.isfinite(gap_width) or gap_width < 0:
-        raise ValueError('gap_width_m must be finite and nonnegative')
-    if not bool(shapely.coverage_is_valid(geometries, gap_width=gap_width)):
-        invalid = shapely.coverage_invalid_edges(geometries, gap_width=gap_width)
-        positions = [i for i, edge in enumerate(invalid) if not edge.is_empty]
-        raise ValueError(f'Invalid coverage: overlaps, unmatched edges or narrow gaps at rows {positions}')
-
-
 def cleanup(frame,right,p):
     if hasattr(shapely, 'has_m') and np.any(shapely.has_m(frame.geometry.to_numpy())): raise ValueError('Cleanup requires explicit 2D input')
     key=p['id']; stable(frame,key); work,factor=metric(frame,p.get('analysis_crs'))
     coverage_details = None
-    method=p['method']; tolerance=float(p['tolerance_m'])/factor
-    if not np.isfinite(tolerance) or tolerance<=0: raise ValueError('Positive finite tolerance required')
+    method=p['method']
+    bounded = method == 'coverage_simplify' and 'max_displacement_m' in p
+    if method == 'coverage_simplify' and 'max_area_change_m2' in p and not bounded:
+        raise ValueError('max_area_change_m2 requires max_displacement_m')
+    if bounded:
+        displacement = float(p['max_displacement_m'])
+        area_limit = float(p['max_area_change_m2']) if 'max_area_change_m2' in p else None
+        if not np.isfinite(displacement) or displacement < 0:
+            raise ValueError('max_displacement_m must be finite and nonnegative')
+        if area_limit is not None and (not np.isfinite(area_limit) or area_limit < 0):
+            raise ValueError('max_area_change_m2 must be finite and nonnegative')
+    else:
+        tolerance=float(p['tolerance_m'])/factor
+        if not np.isfinite(tolerance) or tolerance<=0: raise ValueError('Positive finite tolerance required')
     if method=='near_duplicates':
         rows=[]
         for i,g in enumerate(work.geometry):
@@ -163,12 +158,21 @@ def cleanup(frame,right,p):
         simplify_boundary = p.get('simplify_boundary', False)
         if not isinstance(simplify_boundary, bool): raise ValueError('simplify_boundary must be boolean')
         original = work.geometry.to_numpy()
-        validate_coverage(original, gap_width)
         # Stable ordering also makes input row order independent of backend traversal.
         order = np.argsort(work[key].astype(str).to_numpy(), kind='stable')
-        simplified = shapely.coverage_simplify(original[order], tolerance,
-                                               simplify_boundary=simplify_boundary)
-        geometries = simplified[np.argsort(order)]
+        inverse = np.argsort(order)
+        if bounded:
+            simplified, bounds = simplify_coverage(
+                original[order], math.nextafter(displacement / factor, 0), area_limit=area_limit,
+                simplify_boundary=simplify_boundary, gap_width=gap_width, unit_factor=factor,
+            )
+        else:
+            if not callable(getattr(shapely, 'coverage_simplify', None)):
+                raise ValueError('coverage_simplify requires Shapely 2.1 / GEOS 3.12')
+            validate_coverage(original, gap_width)
+            simplified = shapely.coverage_simplify(original[order], tolerance,
+                                                   simplify_boundary=simplify_boundary)
+        geometries = simplified[inverse]
         validate_coverage(geometries, gap_width)
         before_union = shapely.union_all(original)
         after_union = shapely.union_all(geometries)
@@ -184,7 +188,11 @@ def cleanup(frame,right,p):
                             'vertices_after': int(shapely.get_num_coordinates(geometries).sum()),
                             'analysis_crs': str(work.crs), 'shapely': shapely.__version__,
                             'geos': shapely.geos_version_string,
-                            'tolerance_semantics': 'Visvalingam-Whyatt area-derived scale; not a displacement limit'}
+                            'tolerance_semantics': ('Continuous Hausdorff upper bound from shared chords' if bounded
+                                                    else 'Visvalingam-Whyatt area-derived scale; not a displacement limit')}
+        if bounded:
+            coverage_details.update(max_displacement_m=displacement, max_area_change_m2=area_limit,
+                                    algorithm='constrained_shared_edges')
     else: raise ValueError('Unknown cleanup method')
     result=work.copy(); result.geometry=geometries
     if result.geometry.is_empty.any() or not result.geometry.is_valid.all(): raise ValueError('Candidate collapsed or invalid')
@@ -194,6 +202,9 @@ def cleanup(frame,right,p):
                         'area_delta_m2':(b.area-a.area)*factor**2,'before_parts':int(shapely.get_num_geometries(a)),'after_parts':int(shapely.get_num_geometries(b)),
                         'before_holes':sum(len(g.interiors) for g in shapely.get_parts(a) if g.geom_type=='Polygon'),
                         'after_holes':sum(len(g.interiors) for g in shapely.get_parts(b) if g.geom_type=='Polygon')})
+    if bounded:
+        for impact, i in zip(impacts, inverse):
+            impact['displacement_bound_m'] = bounds[i] * factor
     return result,{'adopted':False,'status':'candidate','impacts':impacts,'business_rules':'not revalidated; approval required', **({'coverage': coverage_details} if coverage_details is not None else {})}
 
 

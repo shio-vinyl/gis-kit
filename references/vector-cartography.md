@@ -43,7 +43,7 @@ python3 gis-kit/scripts/daily.py match source.gpkg --right reference.gpkg --para
 `generalize` 的通用参数为 `id/method/analysis_crs/protected_ids`：
 
 1. `aggregate_points` / `aggregate_polygons` 使用 `distance_m` 建立单链接距离组，稳定 ID 决定顺序。受保护对象独立保留；点组用质心表达，面组取精确 union，保留间隙为多部件，不桥接未知空间或填孔。输出派生 ID、所有来源 ID、来源/输出面积和最大位移。多个距离链可形成跨度大于阈值的组，阈值限制直接邻接距离。
-2. `regularize_buildings` 使用成熟的最小旋转矩形，要求 `max_displacement_m/max_area_change_m2`。保护孔洞、多部件、指定对象及共享边；超限或新增邻居冲突保留原形，候选之间新增交叠则整体拒绝。适用近矩形独立建筑；复杂楼形的正交化、楼群整体移位未实现。共享边简化继续用既有 `cleanup method=coverage_simplify`，不逐面替代。
+2. `regularize_buildings` 按边长提取一组或多组主轴，拟合 L/U/T 形外轮廓和内院，保留孔洞及多部件结构。输出同时满足 `max_displacement_m`（连续 Hausdorff）与 `max_area_change_m2`。指定对象及带共享边的对象保留原形。按稳定 ID 逐一接受低顶点数的合格候选，在邻接冲突时尝试其他候选或保留原形，确保零新增重叠。结果仍需审阅。
 3. `thin_network` 要求 `from/to/priority/keep_priority_at_least`；节点身份与端点坐标一致，交叉处是否连通由显式节点决定。NetworkX 最大生成森林保留所有原节点的无向连通分量，再保留重要/受保护边；排除低优先级冗余环边并逐条记录 ID/WKT/原因。不保留有向通行、绕行长度、转向或导航最优性；不得替代路由网络。相同优先级按排序后的稳定 ID 确定顺序。
 4. `color` 对有效无交叠面建立接触图，`point_touch` 默认 true；贪心拓扑着色保留 `color_index` 和相邻 ID 对。编号只用于区分相邻面，不对应语义类别，也不承诺最少颜色。
 
