@@ -59,13 +59,13 @@ def run(script, operation, source, spec, output):
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)
         if process.returncode != 0:
-            raise RuntimeError(output.with_suffix('.log').read_text())
+            raise RuntimeError(output.with_suffix('.log').read_text(encoding='utf-8'))
     return dict(seconds=time.perf_counter() - started, peak_rss_mib=usage.ru_maxrss / 1024)
 
 
 def outputs_equal(old, new):
-    old_record = json.loads((old / 'record.json').read_text())
-    new_record = json.loads((new / 'record.json').read_text())
+    old_record = json.loads((old / 'record.json').read_text(encoding='utf-8'))
+    new_record = json.loads((new / 'record.json').read_text(encoding='utf-8'))
     if 'zones' in old_record and old_record['zones'] != new_record['zones']:
         raise AssertionError('Zone statistics differ')
     for artifact in old.glob('*.tif'):
@@ -93,7 +93,7 @@ def main():
     results = {}
     for operation in args.operations:
         spec = args.output / f'{operation}.json'
-        spec.write_text(json.dumps(params(operation, vector, args.size)))
+        spec.write_text(json.dumps(params(operation, vector, args.size)), encoding='utf-8')
         records = {'baseline': [], 'candidate': []}
         for i in range(args.repeats):
             outputs = {mode: args.output / f'{operation}-{mode}-{i}' for mode in scripts}
@@ -109,7 +109,7 @@ def main():
         print(operation, results[operation], flush=True)
     report = dict(grid_size=args.size, python=sys.version, shapely=shapely.__version__,
                   numpy=np.__version__, rasterio=rio.__version__, results=results)
-    (args.output / 'benchmark.json').write_text(json.dumps(report, indent=2) + '\n')
+    (args.output / 'benchmark.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 
 
 if __name__ == '__main__':
