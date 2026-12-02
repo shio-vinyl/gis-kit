@@ -7,6 +7,7 @@ from shapely import STRtree
 
 ON_EDGE = 1e-6  # metres: an edge midpoint this close to a source line came from it
 SAME_EDGE_RATIO = 3
+MAX_CLUSTER_LOCATIONS = 12
 
 
 class Joins:
@@ -32,15 +33,18 @@ def as_lines(coordinate_arrays):
     return np.array([shapely.linestrings(c) for c in coordinate_arrays], dtype=object)
 
 
-def insert_vertex(coords, point):
+def insert_vertex(coords, point, *, projected=None):
     """coords with the point on the line nearest to `point` inserted as a vertex; returns (coords, inserted point)."""
     line = shapely.linestrings(coords)
     distance = shapely.line_locate_point(line, shapely.points(point))
     lengths = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(coords, axis=0).T))])
     k = int(min(max(np.searchsorted(lengths, distance, side='right'), 1), len(coords)-1))
-    p = np.array(shapely.get_coordinates(shapely.line_interpolate_point(line, distance))[0])
+    p = projected if projected is not None else shapely.get_coordinates(
+        shapely.line_interpolate_point(line, distance)
+    )[0]
     for existing in (coords[k-1], coords[k]):
-        if np.allclose(existing, p, rtol=0, atol=1e-12):
+        if (np.array_equal(existing, p) if projected is not None else
+                np.allclose(existing, p, rtol=0, atol=1e-12)):
             return coords, existing.copy()
     return np.insert(coords, k, p, axis=0), p
 
@@ -103,11 +107,26 @@ def partition(points, weights, radius):
     return solve(tuple(range(len(points))))[2]
 
 
-def safe_moves(lines, updates, target_line=None):
+def orientation(a, b):
+    return np.sign(a[0]*b[1] - a[1]*b[0])
+
+
+def safe_moves(lines, updates, target_line=None, target_coords=None):
     """Check changed segments against old intersections and intended junctions."""
     changed = {i: lines[i].copy() for i, _ in updates}
     for (i, end), point in updates.items():
         changed[i][end] = point
+    junctions = {}
+    for (i, end), point in updates.items():
+        previous = lines[i][end]
+        adjacent = 1 if end == 0 else -2
+        branches = junctions.setdefault((tuple(previous), tuple(point)), [])
+        old_branch, new_branch = lines[i][adjacent]-previous, changed[i][adjacent]-point
+        for old_peer, new_peer in branches:
+            before = orientation(old_peer, old_branch)
+            if before and orientation(new_peer, new_branch) != before:
+                return False
+        branches.append((old_branch, new_branch))
     for i, new in changed.items():
         old = lines[i]
         if np.any(np.all(new[1:] == new[:-1], axis=1) & np.any(old[1:] != old[:-1], axis=1)):
@@ -118,7 +137,7 @@ def safe_moves(lines, updates, target_line=None):
                 continue
             def turn(x):
                 a, b = x[k]-x[k-1], x[k+1]-x[k]
-                return np.sign(a[0]*b[1] - a[1]*b[0])
+                return orientation(a, b)
             if turn(old) and turn(old) != turn(new):
                 return False
         if not shapely.linestrings(new).is_simple:
@@ -126,27 +145,45 @@ def safe_moves(lines, updates, target_line=None):
 
     old_geoms = as_lines(lines)
     tree = STRtree(old_geoms)
+    target_geom = shapely.linestrings(target_coords) if target_coords is not None else None
+    if target_geom is not None and not target_geom.equals(old_geoms[target_line]):
+        if old_geoms[target_line].is_simple and not target_geom.is_simple:
+            return False
+        neighbors = set(tree.query(target_geom)) | set(tree.query(old_geoms[target_line]))
+        for j in neighbors - set(changed) - {target_line}:
+            before = old_geoms[target_line].intersection(old_geoms[j])
+            after = target_geom.intersection(old_geoms[j])
+            if not before.equals(after):
+                return False
     # A segment can jump completely across an isolated obstacle, leaving
     # both its old and final positions disjoint. Check the swept area too.
     for (i, at), pos in updates.items():
         adjacent = 1 if at == 0 else -2
         swept = shapely.MultiPoint([lines[i][at], pos, lines[i][adjacent],
                                     changed[i][adjacent]]).convex_hull
-        for j in tree.query(swept, predicate='intersects'):
-            if j != i and j not in changed and j != target_line:
-                contact = swept.intersection(old_geoms[j])
+        neighbors = set(tree.query(swept, predicate='intersects'))
+        if target_line is not None:
+            neighbors.add(target_line)
+        for j in neighbors - set(changed):
+            if j != i:
+                obstacle = target_geom if j == target_line and target_geom is not None else old_geoms[j]
+                contact = swept.intersection(obstacle)
                 if not contact.difference(old_geoms[i]).difference(shapely.Point(pos)).is_empty:
                     return False
     tested = set()
     for i, new in changed.items():
         shape = shapely.linestrings(new)
         neighbors = set(tree.query(shape)) | set(tree.query(old_geoms[i])) | set(changed)
+        if target_line is not None:
+            neighbors.add(target_line)
         for j in neighbors:
             pair = tuple(sorted((i, j)))
             if i == j or pair in tested:
                 continue
             tested.add(pair)
             other = shapely.linestrings(changed[j]) if j in changed else old_geoms[j]
+            if j == target_line and target_geom is not None:
+                other = target_geom
             before = old_geoms[i].intersection(old_geoms[j])
             after = shape.intersection(other)
             added = after.difference(before)
@@ -167,7 +204,10 @@ def safe_moves(lines, updates, target_line=None):
             removed = before.difference(after)
             for (line, at), pos in updates.items():
                 peer = j if line == i else i
-                if line in pair and any(np.array_equal(pos, q) for (k, _), q in updates.items() if k == peer):
+                if line in pair and any(
+                    np.array_equal(pos, q) and np.array_equal(lines[line][at], lines[k][end])
+                    for (k, end), q in updates.items() if k == peer
+                ):
                     removed = removed.difference(shapely.Point(lines[line][at]))
             if not removed.is_empty:
                 return False
@@ -197,7 +237,7 @@ def snap(lines, tolerance, rejected=None):
     for component in components.values():
         points = np.array(component)
         weights = np.array([len(owners[key]) for key in component])
-        if len(component) > 12 and cluster_center(points, weights, tolerance) is None:
+        if len(component) > MAX_CLUSTER_LOCATIONS and cluster_center(points, weights, tolerance) is None:
             rejected.append(dict(reason='cluster_search_limit', locations=len(component)))
             continue
         for group, center in partition(points, weights, tolerance):
@@ -209,8 +249,21 @@ def snap(lines, tolerance, rejected=None):
             if all(np.array_equal(lines[i][at], center) for i, at in ends):
                 continue
             if not safe_moves(lines, updates):
-                rejected.append(dict(reason='cluster_topology', target=center))
-                continue
+                members = points[list(group)]
+                counts = weights[list(group)]
+                original_centers = members if len(members) <= MAX_CLUSTER_LOCATIONS else ()
+                alternatives = [
+                    (float(np.sum(counts*np.sum((members-point)**2, axis=1))), tuple(point))
+                    for point in original_centers
+                    if tuple(point) != center and np.all(np.hypot(*(members-point).T) <= tolerance)
+                ]
+                for _, alternative in sorted(alternatives):
+                    if safe_moves(lines, {end: alternative for end in ends}):
+                        center = alternative
+                        break
+                else:
+                    rejected.append(dict(reason='cluster_topology', target=center))
+                    continue
             for i, at in ends:
                 distance = float(np.hypot(*(lines[i][at] - center)))
                 lines[i][at] = center
@@ -227,15 +280,17 @@ def snap(lines, tolerance, rejected=None):
         for _, _, j in targets:
             augmented, pos = insert_vertex(lines[j], lines[i][at])
             distance = float(np.hypot(*(lines[i][at] - pos)))
-            if distance > tolerance or (distance and not safe_moves(lines, {(i, at): pos}, j)):
+            if not distance and np.array_equal(augmented, lines[j]):
+                break
+            if distance > tolerance or not safe_moves(lines, {(i, at): pos}, j, augmented):
                 rejected.append(dict(reason='projection_refused', point=list(point.coords[0]), target=list(pos)))
                 continue
             lines[j] = augmented
             lines[i][at] = pos
             if distance:
                 moves.append(('to-line', i, distance))
-                geometries = as_lines(lines)
-                tree = STRtree(geometries)
+            geometries = as_lines(lines)
+            tree = STRtree(geometries)
             break
     return lines, moves
 
@@ -272,13 +327,16 @@ def gaps(edges, max_gap):
     point_tree, edge_tree = STRtree(points), STRtree(edges)
     candidates = []
 
-    def offer(i, other, kind, target):
+    def offer(i, other, kind, target, target_shape=None):
         bridge = shapely.LineString([points[i], other])
-        if bridge.length == 0:
+        if not 0 < bridge.length <= max_gap:
             return
         # The bridge interior must be disjoint from all existing linework.
         # At the ends, contact is precisely what the bridge is intended for.
-        if any(not bridge.relate_pattern(edges[j], 'FF*******') for j in edge_tree.query(bridge)):
+        obstacles = [edges[j] for j in edge_tree.query(bridge) if j != target or target_shape is None]
+        if target_shape is not None:
+            obstacles.append(target_shape)
+        if any(not bridge.relate_pattern(obstacle, 'FF*******') for obstacle in obstacles):
             return
         candidates.append((bridge, kind, ends[i][1], target))
 
@@ -291,9 +349,11 @@ def gaps(edges, max_gap):
         for j in edge_tree.query(points[i], predicate='dwithin', distance=max_gap):
             if j == edge:
                 continue
-            other = shapely.line_interpolate_point(edges[j], shapely.line_locate_point(edges[j], points[i]))
-            if not other.equals(points[i]) and edges[j].contains(other):
-                offer(i, other, 'to-line', j)
+            offset = shapely.line_locate_point(edges[j], points[i])
+            if 0 < offset < edges[j].length:
+                augmented, projected = insert_vertex(shapely.get_coordinates(edges[j]), ends[i][0])
+                if not any(np.array_equal(projected, end) for end in (augmented[0], augmented[-1])):
+                    offer(i, shapely.Point(projected), 'to-line', j, shapely.linestrings(augmented))
 
     if not candidates:
         return []
@@ -329,6 +389,38 @@ def gaps(edges, max_gap):
         result.extend(choose(tuple(group)))
         choose.cache_clear()
     return [candidates[i] for i in sorted(result)]
+
+
+def close_gaps(edges, candidates):
+    """Insert selected projection coordinates at their exact junctions before noding."""
+    targets = {}
+    bridges = []
+    for bridge, kind, _, target in candidates:
+        bridges.append(bridge)
+        if kind == 'to-line':
+            destination = np.asarray(bridge.coords[-1])
+            targets.setdefault(target, []).append(destination)
+    updated = np.array(edges, dtype=object)
+    for target, destinations in targets.items():
+        coords = shapely.get_coordinates(edges[target])
+        for point in destinations:
+            coords, _ = insert_vertex(coords, point, projected=point)
+        updated[target] = shapely.linestrings(coords)
+    if targets:
+        tree = STRtree(updated)
+        before_tree = STRtree(edges)
+        for target in targets:
+            original, revised = edges[target], updated[target]
+            if original.is_simple and not revised.is_simple:
+                raise ValueError('CAD gap projection creates a self-intersection in its target')
+            neighbors = set(tree.query(revised)) | set(before_tree.query(original))
+            for peer in neighbors - {target}:
+                if not original.intersection(edges[peer]).equals(revised.intersection(updated[peer])):
+                    raise ValueError('CAD gap projection changes an existing linework intersection')
+        for bridge in bridges:
+            if any(not bridge.relate_pattern(updated[j], 'FF*******') for j in tree.query(bridge)):
+                raise ValueError('CAD gap projection vertices conflict after insertion')
+    return np.concatenate([updated, bridges])
 
 
 def sources(geometries, lines, labels):

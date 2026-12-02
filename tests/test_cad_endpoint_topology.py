@@ -60,3 +60,32 @@ def test_projection_refusal_is_reported_by_snap():
     result, _ = faces.snap(source, 1., refused)
     assert tuple(result[0][0]) == (0., 0.)
     assert any(r['reason'] == 'projection_refused' for r in refused)
+
+
+def test_swept_projection_checks_target_outside_the_junction():
+    target = [(1., 1.), (.6, 2.), (.5, 2.1), (1., 1.)]
+    source = [[(0., 0.), (0., 5.)], target]
+    refused = []
+    result, moves = faces.snap(source, 1.415, refused)
+    assert tuple(result[0][0]) == (0., 0.)
+    assert not moves
+    assert [item['reason'] for item in refused] == ['projection_refused']
+
+
+def test_snap_retries_safe_original_center_in_stable_order():
+    obstacle = [(.2, 1.), (.3, 1.), (.25, 1.2), (.2, 1.)]
+    source = [[(0., 0.), (0., 5.)], [(1., 0.), (1., -5.)], obstacle]
+    for order in itertools.permutations(range(3)):
+        result, moves = faces.snap([source[i] for i in order], 1.)
+        assert tuple(result[order.index(0)][0]) == tuple(result[order.index(1)][0]) == (0., 0.)
+        assert [distance for _, _, distance in moves] == [1.]
+
+
+def test_snap_preserves_turn_between_lines_at_an_existing_junction():
+    source = [[(0., 0.), (-1., .1)], [(0., 0.), (1., .1)], [(0., .6), (0., 3.)]]
+    refused = []
+    result, moves = faces.snap(source, .45, refused)
+    assert not moves
+    for line, original in zip(result, source):
+        np.testing.assert_array_equal(line, original)
+    assert [item['reason'] for item in refused] == ['cluster_topology']

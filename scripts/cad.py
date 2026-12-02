@@ -1204,7 +1204,7 @@ def polygonize(args):
     edge_layers = F.sources(edges, lines, list(layers))
     added = np.array([g[0] for g in found], dtype=object) if args.close_gaps and found else np.array([], dtype=object)
     if len(added):
-        edges, polys, cuts, dangles, invalid_rings = F.faces(np.concatenate([lines, added]))
+        edges, polys, cuts, dangles, invalid_rings = F.faces(F.close_gaps(edges, found))
         edge_labels = F.sources(edges, lines, labels)
         edge_layers = F.sources(edges, lines, list(layers))
 
