@@ -38,6 +38,42 @@ python3 gis-kit/scripts/daily.py match source.gpkg --right reference.gpkg --para
 
 `edge_match`：`id/right_id/max_displacement_m/endpoint_pairs`，每个端点对含 `source_id/target_id/source_end/target_end`，端点索引只允许 0 或 -1。只移动指定端点及来源中精确共点的连接端点，不执行全线橡皮片。距离越限、冲突端点、塌缩、自交和新增来源线交叉拒绝；保留前后 WKT、面积和位移影响。输出候选随后走既有 `cleanup_adopt` 的指纹绑定、位移/面积/结构和业务规则门槛。接边位置及语义联系由审核者决定；历史差异不自动对齐现代底图。
 
+### 连续 Fréchet 线匹配与路网候选
+
+设置 `"line_method": "frechet"` 启用连续自由空间判定。`radius_m` 是距离容差，两侧支持长度都必须严格大于 `min_overlap_m`。分别按参考线存储顺序和反向搜索，输出 `orientation`、`hypothesis_id`、双方支持、覆盖率和 Fréchet 距离上下界。`distance_m`、`shape_distance_m`、`angle_deg` 仍表示最近距离、截段 Hausdorff 距离和无向弦角。Fréchet 模式下弦角仅作证据，`max_angle_deg` 可省略。默认 `line_method=projected` 沿用端点投影筛选。
+
+- `frechet_endpoint_step_m` 默认等于 `radius_m`。网格保留原始转角、补充投影和连续见证端点。`frechet_refinements` 默认 1，在嵌套网格上将步长减半一次。每个方向保留四个端点同时按包含关系无法继续扩大的网格假设。同支持量时尝试收紧较长的一侧，区间仍通过连续判定。不同目标、方向和不相包含的区间会分别保留。`match_split` 以 `hypothesis_ids` 区分同一目标的多个假设。
+- `frechet_distance_atol_m` 默认 `1e-7`，控制可行区间的距离二分宽度。距离界基于浮点计算，`threshold_status=boundary` 标记落在容差边缘的候选。输出的弧长始终沿各自原始存储方向从小到大。
+- `record.json` 的 `details.frechet.pairs` 包含每对线、每个方向的端点搜索状态、实际最大网格边长和双侧支持量上下界。支持量是两侧弧长的较小值。下界来自经连续判定的网格见证，上界用放宽阈值的离散判定或已证实的长度上界。双方完全可配时直接得到最优支持量。一般区间的网格结果近似全连续端点问题，距离二分精度和区间搜索精度分别记录。
+- `frechet_max_grid_vertices` 默认每曲线 2048 个网格点，`frechet_max_work` 默认每次运行 200 万个搜索工作单位。`max_pairs` 同时约束检索到的线对数量与最终候选数量。网格或工作预算不足时保留可验证证据、标记未完成和受影响的 ID。`match_transfer` 拒绝受影响的来源和阈值临界候选，仍要求唯一的当前假设、完整来源覆盖、审核人和双方输入指纹。拓扑分数不参与采用。
+
+可在 `match` 或 `match_split` 参数中加入 `topology`，根据显式节点连接，输出局部 1:n 和 m:n 路径候选。
+
+```json
+{
+  "source_nodes": ["from_node", "to_node"],
+  "target_nodes": ["from_node", "to_node"],
+  "target_direction": "travel_direction",
+  "target_forbidden_turns": [["edge-a", "edge-b"]],
+  "max_states": 10000
+}
+```
+
+节点列依存储方向对应两端。相同节点 ID 的坐标必须一致才能连接。空节点保留为未知，XY 交叉不会自动建节点。可选的 `source_direction` 和 `target_direction` 指定值为 `both/forward/reverse` 的通行方向列，省略表示双向。可选的 `source_forbidden_turns` 和 `target_forbidden_turns` 使用有序边 ID 对。输出记录中的 `details.topology` 保留支持的有序路径、真实节点、虚拟切点、支持长度以及已检测到的冲突和未知关系；达到状态上限时标记未完成。候选组允许人工查看多种解释，原始几何候选表照常保留。
+
+#### 柏林道路实测
+
+`tests/run_frechet_osm_acceptance.py` 使用 GraphHopper 固定版本内的 Großer Stern OSM 提取，按原始节点 ID 核对路径和单行标签。把同一快照的几何重组后比较，检查分段、反向存储和路网候选；该验证不代表两套独立地图或现实路网的召回率。数据 © OpenStreetMap contributors，按 ODbL 使用。[数据来源](https://github.com/graphhopper/graphhopper/blob/4a2353f20f2df3e67113a95650800767c9acf3d3/core/files/berlin-siegessaeule.osm.gz) · [署名与许可](https://www.openstreetmap.org/copyright)
+
+```bash
+curl -fL -o /tmp/berlin-siegessaeule.osm.gz \
+  https://raw.githubusercontent.com/graphhopper/graphhopper/4a2353f20f2df3e67113a95650800767c9acf3d3/core/files/berlin-siegessaeule.osm.gz
+python tests/run_frechet_osm_acceptance.py /tmp/berlin-siegessaeule.osm.gz
+```
+
+- Großer Stern 的单行序列 `30806884 → 30806885 → 30194724` 依次经过节点 `3366747771`、`3087286154`。合并来源与三个参考段比较时，将中段反向存储并同步声明单行方向。算法恢复全部三段和 162.134325 m 的 1:3 组。五条邻近对照路段没有进入候选。重建总长绝对误差为 `5.68e-14` m，Hausdorff 误差为 0。
+- Straße des 17. Juni 的东行线 `206170874` 在 OSM 节点 `414959615` 拆为两段。17 m 容差下，西行平行线 `340498991` 也以反向几何候选保留，Fréchet 距离上界为 12.949169 m。三条几何候选均保留多解标记，唯一有拓扑支持的组是同向东行的 489.901017 m 1:2 链。
+
 ## 尺度综合与来源保留
 
 `generalize` 的通用参数为 `id/method/analysis_crs/protected_ids`：
