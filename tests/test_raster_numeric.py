@@ -352,3 +352,80 @@ def test_redistribute_strong_aggregation(tmp_path):
                           dict(reference=str(reference), quantity='total', assumption='uniform_within_source_pixel'))
     assert abs(read(root.parent, root.name)[0, 0]-26214.4) < record['tolerance']
     assert abs(record['conservation_error']) < record['tolerance']
+
+
+@pytest.mark.parametrize('quantity', ['total', 'density'])
+def test_redistribute_windowed_matches_full(tmp_path, quantity):
+    import hashlib
+
+    rng = np.random.default_rng(20261202)
+    data = rng.uniform(0, 2, (17, 21))
+    data[6:10, 4:7] = np.nan
+    data[5, 5] = 0
+    path = tif(tmp_path/'source-window.tif', data, from_origin(0, 21, 1, 1.25))
+    reference = tif(tmp_path/'reference-window.tif', np.zeros((15, 17)), from_origin(3.2, 17.1, 1.3, 1.6))
+    p = dict(reference=str(reference), quantity=quantity, assumption='uniform_within_source_pixel', format='COG')
+    full, full_record = direct(tmp_path, 'redistribute', [path], p)
+    stream, record = direct(tmp_path, 'redistribute', [path], dict(p, block_size=3))
+    assert record['execution']['mode'] == 'windowed'
+    assert full_record['execution']['mode'] == 'bounded_full_array'
+    for name, details in [('result.tif', record), ('coverage.tif', record['coverage'])]:
+        with rio.open(full/name) as a, rio.open(stream/name) as b:
+            old, new = a.read(1, masked=True), b.read(1, masked=True)
+            np.testing.assert_array_equal(old.mask, new.mask)
+            np.testing.assert_allclose(old.compressed(), new.compressed(), rtol=0., atol=1e-12)
+            expected_sha = hashlib.sha256(new.data.astype('<f8').tobytes()).hexdigest()
+            assert details['decoded_sha256'] == expected_sha
+            assert b.tags(ns='IMAGE_STRUCTURE')['LAYOUT'] == 'COG'
+    for key in ('source_total', 'allocated', 'unallocated', 'readback_total'):
+        assert record[key] == pytest.approx(full_record[key], rel=1e-12)
+
+
+def test_redistribute_windowed_compensation(tmp_path):
+    data = np.full((101, 101), 1.2e-4)
+    data[0, 0] = 2**40
+    path = tif(tmp_path/'dynamic-range.tif', data, from_origin(0, 101, 1, 1))
+    reference = tif(tmp_path/'dynamic-target.tif', [[0]], from_origin(0, 101, 101, 101))
+    p = dict(reference=str(reference), quantity='total', assumption='uniform_within_source_pixel', block_size=1)
+    root, record = direct(tmp_path, 'redistribute', [path], p)
+    assert read(root.parent, root.name)[0, 0] == 2**40+10200*1.2e-4
+    assert record['conservation_error'] == 0
+
+
+def test_redistribute_windowed_budget_and_global_preflight(tmp_path, monkeypatch):
+    source = tif(tmp_path/'source.tif', np.ones((64, 64)), from_origin(0, 64, 1, 1))
+    reference = tif(tmp_path/'reference.tif', np.zeros((43, 43)), from_origin(5, 44, 1, 1))
+    p = dict(reference=str(reference), quantity='total', assumption='uniform_within_source_pixel')
+    monkeypatch.setenv('GIS_KIT_MEMORY_BUDGET', '100000')
+    _, record = direct(tmp_path, 'redistribute', [source], p)
+    assert record['execution']['mode'] == 'windowed' and record['execution']['block_size'] < 64
+    assert record['allocated'] == 43**2
+    assert record['unallocated'] == 64**2-43**2
+
+    bad = np.ones((64, 64))
+    bad[0, 0] = -1  # Entirely outside the target, but still must fail the source check.
+    negative = tif(tmp_path/'negative.tif', bad, from_origin(0, 64, 1, 1))
+    rcli(tmp_path, 'negative-outside', 'redistribute', [negative], p, success=False)
+    assert not list(tmp_path.glob('.raster-*'))
+
+
+def test_redistribute_windowed_readback_failure_is_atomic(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    source = tif(tmp_path/'source.tif', [[1., 2.], [3., 4.]])
+    spec = tmp_path/'params.json'
+    spec.write_text(json.dumps(dict(reference=str(source), quantity='total',
+                                    assumption='uniform_within_source_pixel', block_size=1)), encoding='utf-8')
+    out = tmp_path/'output'
+    readback = n._readback_windows
+
+    def corrupt(path, *args):
+        if path.name == 'coverage.tif':
+            with rio.open(path, 'r+') as ds:
+                ds.write(np.array([[np.nan]]), 1, window=rio.windows.Window(0, 0, 1, 1))
+        return readback(path, *args)
+
+    monkeypatch.setattr(n, '_readback_windows', corrupt)
+    with pytest.raises(ValueError, match='Decoded output mismatch'):
+        raster.execute(Namespace(input=[str(source)], params=str(spec), output=str(out), operation='redistribute'))
+    assert not out.exists() and not list(tmp_path.glob('.raster-*'))
