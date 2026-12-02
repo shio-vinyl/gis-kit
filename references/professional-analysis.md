@@ -69,7 +69,7 @@ $PY gis-kit/scripts/nonlinear-georef.py source.png gcps.json --params policy.jso
   --backend-gdalwarp "$EXISTING_GDALWARP" --output "$RUN/tps"
 ```
 
-复用仿射控制点、图框与来源哈希的契约。至少 6 个 fit 点拟合插值 TPS，至少 4 个冻结 check 点独立验收，并保留仿射基准。policy 继续使用 `grid_step_px/max_inverse_error_px/max_roundtrip_px/max_condition/resolution/resampling/rationale`。诊断格网和逆向门槛均以源像素度量，输出分辨率以目标 CRS 单位度量。诊断将 GDAL 逆向样条作为初值，用解析 Jacobian 做阻尼 Newton 迭代，并按 GCP ID 或像素坐标记录未收敛的点。图框、check 点和双空间残差仍写入记录，任何门槛未通过时不发布 TIFF 或矢量成果。
+复用仿射控制点、图框与来源哈希的契约。至少 6 个 fit 点拟合插值 TPS，至少 4 个冻结 check 点独立验收，并保留仿射基准。policy 继续使用 `grid_step_px/max_inverse_error_px/max_roundtrip_px/max_condition/resolution/resampling/rationale`。诊断格网和逆向门槛均以源像素度量，输出分辨率以目标 CRS 单位度量。保留 Rasterio GDAL 原生正向、逆向样条和有限差分的冻结验收。解析诊断另用 GDAL 逆向样条作为初值，以解析 Jacobian 做阻尼 Newton 迭代，并按 GCP ID 或像素坐标记录未收敛的点。报告的 `check`、`diagnostics` 和 `points` 顶层数值来自原生 GDAL，`analytic` 子项给出解析结果。报告逐 GCP 记录两种正向求值的差值，并汇总诊断格网的差值。图框、check 点和双空间残差仍写入记录，任何门槛未通过时不发布 TIFF 或矢量成果。
 
 ### 连续域 TPS 证书
 

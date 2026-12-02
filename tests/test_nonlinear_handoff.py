@@ -20,7 +20,7 @@ def test_tps_independent_gates(tmp_path,gate):
     image,gcps,p=gcp_fixture(tmp_path);data=json.loads(gcps.read_text(encoding='utf-8'))
     if gate=='world':data['acceptance_policy']['max_check_rmse']=0
     elif gate=='inverse':p['max_inverse_error_px']=1e-12
-    elif gate=='roundtrip':p['max_roundtrip_px']=1e-15
+    elif gate=='roundtrip':p['max_roundtrip_px']=1e-12
     elif gate=='coverage':data['frame']['pixel_region']=box(0,0,49,49).__geo_interface__
     else:
         data['points'][3]['world'][0]-=80
@@ -28,6 +28,49 @@ def test_tps_independent_gates(tmp_path,gate):
     assert r['status']=='hold' and not (tmp_path/'held/warped.tif').exists()
     expected=dict(world='Frozen world',inverse='Frozen inverse',roundtrip='Inverse roundtrip',coverage='Fit hull',fold='Certified fold')[gate]
     assert any(expected in reason for reason in r['reasons'])
+    if gate == 'roundtrip':
+        assert r['diagnostics']['analytic']['roundtrip_max_px'] < p['max_roundtrip_px']
+        assert r['diagnostics']['roundtrip_max_px'] > p['max_roundtrip_px']
+        assert 'Inverse roundtrip threshold exceeded (native GDAL reverse spline)' in r['reasons']
+
+
+@pytest.mark.parametrize('divergence,reason', [
+    ('world', 'Frozen world check threshold exceeded (native GDAL)'),
+    ('fold', 'Sampled fold or singularity detected (native GDAL)'),
+    ('condition', 'Sampled local anisotropy threshold exceeded (native GDAL)'),
+])
+def test_native_gdal_divergence_holds_a_certified_interpolant(tmp_path, monkeypatch, divergence, reason):
+    image, gcps, policy = gcp_fixture(tmp_path)
+    native_forward = G.forward
+
+    def divergent_forward(transformer, xy):
+        xy = np.asarray(xy)
+        predicted = native_forward(transformer, xy)
+        if divergence == 'world':
+            predicted[:, 0] += 100
+        else:
+            # (14.5, 14) is a centered-difference sample, away from all GCPs.
+            affected = (xy[:, 0] == 14.5) & (xy[:, 1] == 14)
+            predicted[affected, 0] -= 4 if divergence == 'fold' else 1.9
+        return predicted
+
+    monkeypatch.setattr(G, 'forward', divergent_forward)
+    output = tmp_path / 'held'
+    report = G.execute(image, gcps, policy, output)
+    assert report['certificate']['status'] == 'certified'
+    assert report['check']['analytic']['rmse'] < 2
+    assert report['status'] == 'hold' and reason in report['reasons']
+    assert not (output / 'warped.tif').exists()
+    if divergence == 'world':
+        assert report['diagnostics']['native_analytic_grid_difference_world']['max'] == pytest.approx(100, abs=1)
+        assert all(point['native_analytic_difference_world'] == pytest.approx(100, abs=1) for point in report['points'])
+    elif divergence == 'fold':
+        assert report['diagnostics']['fold_count'] == 1
+        assert report['diagnostics']['analytic']['fold_count'] == 0
+    else:
+        assert report['diagnostics']['fold_count'] == 0
+        assert report['diagnostics']['max_condition'] > policy['max_condition']
+        assert report['diagnostics']['analytic']['max_condition'] < policy['max_condition']
 
 @pytest.mark.parametrize('resampling',['nearest','bilinear'])
 def test_tps_holes_transparent_alpha(tmp_path,resampling):

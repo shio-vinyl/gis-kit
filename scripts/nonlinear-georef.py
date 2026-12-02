@@ -131,54 +131,99 @@ def execute(image,gcps,p,output,backend=None,pixel_vectors=None,pixel_manifest=N
         xmin,ymin,xmax,ymax=area.bounds;xs=np.arange(xmin,xmax,p['grid_step_px']);ys=np.arange(ymin,ymax,p['grid_step_px'])
         if len(xs)*len(ys)>1000000:raise ValueError('Fold diagnostic grid exceeds guard')
         yy,xx=np.meshgrid(ys,xs,indexing='ij');sample=np.column_stack((xx.ravel(),yy.ravel()));sample=sample[intersects_xy(area,sample[:,0],sample[:,1])]
-        sample=np.vstack((sample,pixels))
+        grid_count=len(sample);sample=np.vstack((sample,pixels))
         model=TPS(pixels[~checks],worlds[~checks])
         sign=np.sign(np.linalg.det(np.array(base['matrix'])[:,:2]))
         certificate=certify(model,area,sign,p['max_condition'])
         write_json(stage/'tps-certificate.json',certificate)
-        pred=model.forward(pixels)
-        err=np.linalg.norm((pred-worlds),axis=1)
+
+        analytic_pred=model.forward(pixels)
+        analytic_err=np.linalg.norm(analytic_pred-worlds,axis=1)
         relative=model.relative(sample)
         with transformer(base) as tr:
-            reverse, inverse_ok, inverse_residual=inverse(tr,worlds,model)
-            roundtrip_pixels, roundtrip_ok, roundtrip_residual=inverse(tr,relative,model,relative=True)
+            pred=forward(tr,pixels)
+            native_reverse=approximate_inverse(tr,worlds)
+            native_sample=forward(tr,sample)
+            native_roundtrip=np.linalg.norm(approximate_inverse(tr,native_sample)-sample,axis=1)
+            dx=forward(tr,sample+[.5,0])-forward(tr,sample-[.5,0])
+            dy=forward(tr,sample+[0,.5])-forward(tr,sample-[0,.5])
+            native_jac=np.stack((dx,dy),axis=2)
+            reverse,inverse_ok,inverse_residual=model.inverse(worlds,native_reverse)
+            roundtrip_pixels,roundtrip_ok,roundtrip_residual=inverse(tr,relative,model,relative=True)
             dense=np.array(segmentize(area.exterior,1).coords);boundary=forward(tr,dense)
+        if not all(np.isfinite(x).all() for x in (pred,native_reverse,native_roundtrip,native_jac,boundary)):
+            raise ValueError('Nonfinite native GDAL TPS result')
+        err=np.linalg.norm(pred-worlds,axis=1)
+        native_inv_err=np.linalg.norm(native_reverse-pixels,axis=1)
+        native_determinants=np.linalg.det(native_jac)
+        native_condition=float(np.linalg.cond(native_jac).max())
+        native_fold_count=int((native_determinants*sign<=0).sum())
+        del dx,dy,native_jac,native_determinants
+        point_difference=np.linalg.norm(pred-analytic_pred,axis=1)
+        grid_difference=np.linalg.norm(native_sample[:grid_count]-(relative[:grid_count]+model.origin),axis=1)
+
         inv_err=np.linalg.norm(reverse-pixels,axis=1)
         roundtrip=np.linalg.norm(roundtrip_pixels-sample,axis=1)
         jac=model.relative(sample,jacobian=True)
-        if not all(np.isfinite(x).all() for x in (pred,jac,boundary)):raise ValueError('Nonfinite TPS result')
+        if not all(np.isfinite(x).all() for x in (analytic_pred,jac)):raise ValueError('Nonfinite analytic TPS result')
         determinants=np.linalg.det(jac);condition=np.linalg.cond(jac)
         finite=lambda value:float(value) if np.isfinite(value) else None
-        rmse=float(np.sqrt(np.mean(err[checks]**2)));maximum=float(err[checks].max());policy=base['acceptance_policy'];reasons=[]
+        rmse=float(np.sqrt(np.mean(err[checks]**2)));maximum=float(err[checks].max())
+        analytic_rmse=float(np.sqrt(np.mean(analytic_err[checks]**2)));analytic_max=float(analytic_err[checks].max())
+        policy=base['acceptance_policy'];reasons=[]
         if not policy:reasons.append('Missing source acceptance policy')
         else:
-            if rmse>policy['max_check_rmse'] or maximum>policy['max_check_error']:reasons.append('Frozen world check threshold exceeded')
+            if rmse>policy['max_check_rmse'] or maximum>policy['max_check_error']:
+                reasons.append('Frozen world check threshold exceeded (native GDAL)')
+            if analytic_rmse>policy['max_check_rmse'] or analytic_max>policy['max_check_error']:
+                reasons.append('Frozen world check threshold exceeded (analytic TPS)')
             if base['coverage']['fit_fraction']+1e-12<policy['min_fit_coverage']:reasons.append('Fit hull coverage below policy')
+        if native_inv_err[checks].max()>p['max_inverse_error_px']:
+            reasons.append('Frozen inverse check threshold exceeded (native GDAL reverse spline)')
+        if native_roundtrip.max()>p['max_roundtrip_px']:
+            reasons.append('Inverse roundtrip threshold exceeded (native GDAL reverse spline)')
+        if native_fold_count:reasons.append('Sampled fold or singularity detected (native GDAL)')
+        if native_condition>p['max_condition']:
+            reasons.append('Sampled local anisotropy threshold exceeded (native GDAL)')
         if not inverse_ok.all():reasons.append('Newton inverse did not converge for one or more GCPs')
         if not roundtrip_ok.all():reasons.append('Newton inverse did not converge for one or more roundtrip samples')
-        if inv_err[checks].max()>p['max_inverse_error_px']:reasons.append('Frozen inverse check threshold exceeded')
-        if roundtrip.max()>p['max_roundtrip_px']:reasons.append('Inverse roundtrip threshold exceeded')
+        if inv_err[checks].max()>p['max_inverse_error_px']:
+            reasons.append('Frozen inverse check threshold exceeded (analytic Newton)')
+        if roundtrip.max()>p['max_roundtrip_px']:
+            reasons.append('Inverse roundtrip threshold exceeded (analytic Newton)')
         if certificate['status']=='fold':reasons.append('Certified fold detected in frame')
         elif certificate['status']=='condition':reasons.append('Certified local anisotropy threshold exceeded')
         elif certificate['status']!='certified':reasons.append('Continuous TPS certification inconclusive')
         report=dict(method='GDAL TPS',status='hold' if reasons else 'pass',reasons=reasons,
                     source_sha256=before[0],gcps_sha256=before[1],source_gcp_input=base['gcp_input'],
-                    affine_check=base['check'],check=dict(rmse=rmse,max=maximum,inverse_max_px=finite(inv_err[checks].max())),
-                    diagnostics=dict(sample_count=len(sample),roundtrip_max_px=finite(roundtrip.max()),
-                                     max_condition=finite(condition.max()),fold_count=int((determinants*sign<=0).sum()),
-                                     inverse_failure_ids=[x['id'] for x,ok in zip(base['points'],inverse_ok) if not ok],
-                                     roundtrip_failures=[dict(pixel=sample[i].tolist(),residual_world=finite(roundtrip_residual[i]))
-                                                         for i in np.flatnonzero(~roundtrip_ok)]),
+                    affine_check=base['check'],
+                    check=dict(rmse=rmse,max=maximum,inverse_max_px=finite(native_inv_err[checks].max()),
+                               analytic=dict(rmse=analytic_rmse,max=analytic_max,inverse_max_px=finite(inv_err[checks].max()))),
+                    diagnostics=dict(sample_count=len(sample),gdal_version=rio.__gdal_version__,
+                                     roundtrip_max_px=finite(native_roundtrip.max()),max_condition=finite(native_condition),
+                                     fold_count=native_fold_count,
+                                     native_analytic_grid_difference_world=dict(sample_count=grid_count,
+                                         rmse=finite(np.sqrt(np.mean(grid_difference**2))) if grid_count else None,
+                                         max=finite(grid_difference.max()) if grid_count else None),
+                                     analytic=dict(roundtrip_max_px=finite(roundtrip.max()),
+                                         max_condition=finite(condition.max()),fold_count=int((determinants*sign<=0).sum()),
+                                         inverse_failure_ids=[x['id'] for x,ok in zip(base['points'],inverse_ok) if not ok],
+                                         roundtrip_failures=[dict(pixel=sample[i].tolist(),residual_world=finite(roundtrip_residual[i]))
+                                                             for i in np.flatnonzero(~roundtrip_ok)])),
                     certificate=dict(file='tps-certificate.json',sha256=digest(stage/'tps-certificate.json'),
                                      status=certificate['status'],witness=certificate.get('witness'),
                                      implementation_sha256=digest(_tps.__file__),
                                      injective_on_bounding_rectangle=certificate.get('injective_on_bounding_rectangle')),
                     policy=p,coverage=base['coverage'],
                     points=[dict(id=x['id'],role=x['role'],pixel=x['pixel'],world=x['target_world'],
-                                 predicted=w.tolist(),world_error=float(e),inverse_pixel=[finite(c) for c in q],
-                                 inverse_status='converged' if ok else 'failed',inverse_residual_world=finite(residual))
-                            for x,w,e,q,ok,residual in zip(base['points'],pred,err,reverse,inverse_ok,inverse_residual)],
-                    limitations=['Numerical inverse diagnostics use analytic Newton; raster resampling retains native GDAL TPS',
+                                 predicted=pred[i].tolist(),world_error=float(err[i]),inverse_pixel=native_reverse[i].tolist(),
+                                 native_analytic_difference_world=float(point_difference[i]),
+                                 analytic=dict(predicted=analytic_pred[i].tolist(),world_error=float(analytic_err[i]),
+                                     inverse_pixel=[finite(c) for c in reverse[i]],
+                                     inverse_status='converged' if inverse_ok[i] else 'failed',
+                                     inverse_residual_world=finite(inverse_residual[i])))
+                            for i,x in enumerate(base['points'])],
+                    limitations=['Native checks use Rasterio GDAL and its reverse TPS; analytic checks use the frozen-fit interpolant and Newton',
                                  'Printed-grid geometric fit, not surveyed ground accuracy',
                                  'No automatic promotion of historical objects; no Bezier handle-only transformation'])
         # Overlay source and inverse references, with the same frozen check points.
